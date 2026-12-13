@@ -119,8 +119,14 @@ def block_in_box_done(obs):
             and obs["gripper.pos"] > GRIP_DONE_OPEN)
 
 
-def pixel_servo(robot, dataset, hover_proj, lo, hi, events):
-    """精伺服：悬停回归投影误差 ≤15px 收敛。返回末态 6 关节或 None（弃集）。"""
+def pixel_servo(robot, dataset, hover_proj, lo, hi, events, block_start):
+    """精伺服：可见时回归误差 ≤15px 收敛；不可见且回归判定在位 → 遮挡到达。
+
+    悬停遮挡是物理常态（演示数据 6/10 悬停帧前摄丢块）——夹爪正上方挡住积木
+    恰恰说明到位了。判定：丢失时用悬停回归反推当前臂对应的积木位，离开局
+    实测位置 ≤ ARRIVED_OCC_PX 即认为在位，交 ACT 终段接近。
+    """
+    ARRIVED_OCC_PX = 45.0
     lost = 0
     err_norm = float("nan")
     for it in range(args.servo_iters):
@@ -128,16 +134,20 @@ def pixel_servo(robot, dataset, hover_proj, lo, hi, events):
             return None
         t0 = time.perf_counter()
         obs = robot.get_observation()
+        q = obs_state6(obs)
         block = detect_block(obs)
         if block is None:
+            pred_err = float(np.linalg.norm(hover_proj(q[:5]) - block_start))
+            if pred_err <= ARRIVED_OCC_PX:
+                print(f"    [伺服 {it}] ✅ 遮挡到达（回归预测偏差 {pred_err:.0f}px ≤ {ARRIVED_OCC_PX:.0f}）")
+                return q
             lost += 1
-            print(f"    [伺服 {it}] 积木丢失 {lost}/{SERVO_LOST_LIMIT}")
+            print(f"    [伺服 {it}] 积木丢失 {lost}/{SERVO_LOST_LIMIT}（回归预测偏差 {pred_err:.0f}px）")
             if lost >= SERVO_LOST_LIMIT:
                 return None
             time.sleep(0.1)
             continue
         lost = 0
-        q = obs_state6(obs)
         err = hover_proj(q[:5]) - np.array(block)
         err_norm = float(np.linalg.norm(err))
         if err_norm <= SERVO_TOL_PX:
@@ -327,7 +337,8 @@ def main():
                 print("  ⚠️ 臂开始运动，手移开！")
                 cur = obs_state6(robot.get_observation())
                 smooth_move_recorded(robot, dataset, cur, tgt, lo, hi)
-                q_end = pixel_servo(robot, dataset, hover_proj, lo, hi, events)
+                q_end = pixel_servo(robot, dataset, hover_proj, lo, hi, events,
+                                    np.array(block, float))
                 if q_end is None:
                     print("  ❌ 伺服失败，弃集回起点")
                     dataset.clear_episode_buffer()
