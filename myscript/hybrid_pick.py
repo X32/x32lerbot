@@ -211,12 +211,15 @@ def policy_phase(robot, dataset, policy_pkg, lo, hi, events):
 
 def load_policy(ckpt):
     import torch
-    from lerobot.policies.act.modeling_act import ACTPolicy
+    from lerobot.policies.act.modeling_act import ACTPolicy, ACTTemporalEnsembler
     from lerobot.policies.factory import make_pre_post_processors
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     policy = ACTPolicy.from_pretrained(ckpt).eval().to(device)
     policy.config.n_action_steps = 1                      # 镜像部署旗子
     policy.config.temporal_ensemble_coeff = 0.01
+    if not hasattr(policy, "temporal_ensembler"):         # 集成器只在构造期创建，事后改配置需补建
+        policy.temporal_ensembler = ACTTemporalEnsembler(
+            policy.config.temporal_ensemble_coeff, policy.config.chunk_size)
     pre, post = make_pre_post_processors(policy_cfg=policy.config, pretrained_path=ckpt,
                                          preprocessor_overrides={"device_processor": {"device": device}})
     return policy, pre, post, device
