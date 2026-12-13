@@ -1,0 +1,371 @@
+#!/usr/bin/env python
+"""混合抓放：脚本视觉伺服到积木上方 → ACT 接管抓取搬运入盒 → 全程录制 v4 数据。
+
+架构（每集）:
+  ① 绿块检测（前摄 HSV）
+  ② 粗移动：当前位 → 挖掘的预抓取位（30Hz 插值，录制）
+  ③ 精伺服：像素级闭环（FK 投影 + 阻尼最小二乘，≤3°/轮 @10Hz，录制）
+  ④ ACT 接管：policy.reset() 后 30Hz select_action 循环（≤40s，逐拍限位，录制）
+  ⑤ 存集 → 回起点 → 下一集
+键盘: → 提前结束存集 | ← 作废本集 | Esc 收工（与 lerobot-record 一致）
+
+用法:
+  挖掘预抓取表（离线一次性）:
+    PYTHONPATH= uv run --no-sync python myscript/hybrid_pick.py --mine-only
+  干跑（只连相机不连臂）:
+    PYTHONPATH= uv run --no-sync python myscript/hybrid_pick.py --dry-run
+  单集有人盯场:
+    PYTHONPATH= uv run --no-sync python myscript/hybrid_pick.py --episodes 1
+  批量 10 集 + 收工判卷:
+    PYTHONPATH= uv run --no-sync python myscript/hybrid_pick.py --episodes 10
+"""
+import argparse
+import contextlib
+import sys
+import time
+
+import numpy as np
+
+sys.path.insert(0, "myscript")
+import hybrid_common as hc  # noqa: E402
+
+TASK = "拿起桌上的积木放进盒子"
+CKPT = "outputs/train/act_task1v3_s67_seed1000/checkpoints/030000/pretrained_model"
+DATASET_REPO = "zihao/hybrid_task1_v4"
+DATASET_ROOT = "/mnt/nvme_data/huggingface_cache/lerobot/zihao/hybrid_task1_v4"
+PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5CBC431912-if00"
+BOX = (305, 245, 395, 330)          # 入盒判定区（前摄像素，track_block_green 同款）
+SERVO_TOL_PX = 15.0
+SERVO_LOST_LIMIT = 5
+SERVO_MAX_STEP_DEG = 3.0
+POLICY_TIME_S = 40.0
+FPS = 30
+GRIP_DONE_OPEN = 30.0               # 夹爪 >30 视为张开（入盒完成判据之一）
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--episodes", type=int, default=10)
+ap.add_argument("--dry-run", action="store_true", help="只连相机验证检测与计划，不连臂")
+ap.add_argument("--mine-only", action="store_true", help="离线挖掘预抓取表后退出")
+ap.add_argument("--k", type=int, default=1, help="预抓取 k 近邻数（默认1，混合关节会因FK非线性漂移）")
+ap.add_argument("--servo-iters", type=int, default=20)
+ap.add_argument("--repo", default=DATASET_REPO)
+ap.add_argument("--root", default=DATASET_ROOT)
+args = ap.parse_args()
+
+
+def make_features():
+    names = [f"{m}.pos" for m in hc.MOTORS]
+    return {
+        "observation.state": {"dtype": "float32", "shape": (6,), "names": names},
+        "action": {"dtype": "float32", "shape": (6,), "names": names},
+        "observation.images.front": {"dtype": "video", "shape": (480, 640, 3),
+                                     "names": ["height", "width", "channels"]},
+        "observation.images.third_person": {"dtype": "video", "shape": (480, 640, 3),
+                                            "names": ["height", "width", "channels"]},
+    }
+
+
+def obs_state6(obs):
+    return np.array([obs[f"{m}.pos"] for m in hc.MOTORS])
+
+
+def clamp6(q, lo, hi):
+    return np.clip(np.asarray(q, float), lo, hi)
+
+
+def as_action(q6):
+    return {f"{m}.pos": float(v) for m, v in zip(hc.MOTORS, q6)}
+
+
+def record_frame(dataset, obs, sent6):
+    dataset.add_frame({
+        "observation.state": obs_state6(obs).astype(np.float32),
+        "action": np.asarray(sent6, float).astype(np.float32),
+        "observation.images.front": obs["front"],
+        "observation.images.third_person": obs["third_person"],
+        "task": TASK,
+    })
+
+
+def smooth_move_recorded(robot, dataset, cur6, tgt6, lo, hi, duration_s=1.5):
+    """粗移动：30Hz 线性插值，每拍 send+obs+record。"""
+    n = int(duration_s * FPS)
+    for i in range(1, n + 1):
+        t0 = time.perf_counter()
+        q = clamp6(cur6 + (tgt6 - cur6) * i / n, lo, hi)
+        sent = robot.send_action(as_action(q))
+        obs = robot.get_observation()
+        record_frame(dataset, obs, np.array(list(sent.values())))
+        time.sleep(max(0.0, 1 / FPS - (time.perf_counter() - t0)))
+
+
+def smooth_move(robot, cur6, tgt6, lo, hi, duration_s=1.5):
+    """不录制的回起点移动。"""
+    n = int(duration_s * FPS)
+    for i in range(1, n + 1):
+        q = clamp6(cur6 + (tgt6 - cur6) * i / n, lo, hi)
+        robot.send_action(as_action(q))
+        time.sleep(1 / FPS)
+
+
+def detect_block(obs):
+    c, n = hc.green_centroid_rgb(obs["front"])
+    return c
+
+
+def block_in_box_done(obs):
+    c, _ = hc.green_centroid_rgb(obs["front"])
+    return (c is not None and BOX[0] < c[0] < BOX[2] and BOX[1] < c[1] < BOX[3]
+            and obs["gripper.pos"] > GRIP_DONE_OPEN)
+
+
+def pixel_servo(robot, dataset, hover_proj, lo, hi, events):
+    """精伺服：悬停回归投影误差 ≤15px 收敛。返回末态 6 关节或 None（弃集）。"""
+    lost = 0
+    err_norm = float("nan")
+    for it in range(args.servo_iters):
+        if events["exit_early"] or events["stop_recording"]:
+            return None
+        t0 = time.perf_counter()
+        obs = robot.get_observation()
+        block = detect_block(obs)
+        if block is None:
+            lost += 1
+            print(f"    [伺服 {it}] 积木丢失 {lost}/{SERVO_LOST_LIMIT}")
+            if lost >= SERVO_LOST_LIMIT:
+                return None
+            time.sleep(0.1)
+            continue
+        lost = 0
+        q = obs_state6(obs)
+        err = hover_proj(q[:5]) - np.array(block)
+        err_norm = float(np.linalg.norm(err))
+        if err_norm <= SERVO_TOL_PX:
+            print(f"    [伺服 {it}] ✅ 收敛 残差 {err_norm:.0f}px")
+            return q
+        J = np.zeros((2, 5))
+        for j in range(5):
+            qp, qm = q[:5].copy(), q[:5].copy()
+            qp[j] += 2.0
+            qm[j] -= 2.0
+            J[:, j] = (hover_proj(qp) - hover_proj(qm)) / 4.0
+        lam = (0.15 * err_norm) ** 2 + 1.0
+        dq = np.linalg.solve(J.T @ J + lam * np.eye(5), J.T @ (-err))
+        dq = np.clip(dq, -SERVO_MAX_STEP_DEG, SERVO_MAX_STEP_DEG)
+        q_cmd = clamp6(np.concatenate([q[:5] + dq, [q[5]]]), lo, hi)
+        sent = robot.send_action(as_action(q_cmd))
+        record_frame(dataset, obs, np.array(list(sent.values())))
+        print(f"    [伺服 {it}] 残差 {err_norm:5.0f}px → 步进 {np.round(dq, 1)}")
+        time.sleep(max(0.0, 0.1 - (time.perf_counter() - t0)))
+    print(f"    [伺服] ❌ 未收敛（残差 {err_norm:.0f}px）")
+    return None
+
+
+def policy_phase(robot, dataset, policy_pkg, lo, hi, events):
+    """ACT 接管：30Hz 循环 ≤40s，逐拍限位。"""
+    import torch
+    from lerobot.policies.utils import prepare_observation_for_inference
+    policy, pre, post, device = policy_pkg
+    policy.reset()
+    t_start = time.perf_counter()
+    n_ticks = 0
+    while time.perf_counter() - t_start < POLICY_TIME_S:
+        if events["stop_recording"]:
+            break
+        t0 = time.perf_counter()
+        obs = robot.get_observation()
+        if events["exit_early"]:
+            events["exit_early"] = False
+            break
+        obs_in = {
+            "observation.images.front": obs["front"],
+            "observation.images.third_person": obs["third_person"],
+            "observation.state": obs_state6(obs).astype(np.float32),
+        }
+        with torch.inference_mode():
+            batch = prepare_observation_for_inference(obs_in, device, TASK)
+            a = post(policy.select_action(pre(batch))).squeeze(0).cpu().numpy()
+        a = clamp6(a, lo, hi)
+        sent = robot.send_action(as_action(a))
+        record_frame(dataset, obs, np.array(list(sent.values())))
+        n_ticks += 1
+        if n_ticks % 60 == 0:
+            print(f"    [策略 {time.perf_counter() - t_start:4.1f}s] "
+                  f"grip={obs['gripper.pos']:.0f} pan={obs['shoulder_pan.pos']:.0f}")
+        if n_ticks > 30 and block_in_box_done(obs):
+            print("    [策略] ✅ 积木入盒且夹爪张开，提前收工")
+            break
+        time.sleep(max(0.0, 1 / FPS - (time.perf_counter() - t0)))
+    print(f"    [策略] 结束（{time.perf_counter() - t_start:.1f}s / {n_ticks} 拍）")
+
+
+def load_policy(ckpt):
+    import torch
+    from lerobot.policies.act.modeling_act import ACTPolicy
+    from lerobot.policies.factory import make_pre_post_processors
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    policy = ACTPolicy.from_pretrained(ckpt).eval().to(device)
+    policy.config.n_action_steps = 1                      # 镜像部署旗子
+    policy.config.temporal_ensemble_coeff = 0.01
+    pre, post = make_pre_post_processors(policy_cfg=policy.config, pretrained_path=ckpt,
+                                         preprocessor_overrides={"device_processor": {"device": device}})
+    return policy, pre, post, device
+
+
+def connect_robot():
+    from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
+    from lerobot.robots.so_follower.config_so_follower import SO101FollowerConfig
+    from lerobot.robots.so_follower.so_follower import SO101Follower
+    cams = {
+        "front": OpenCVCameraConfig(index_or_path=0, fps=30, width=640, height=480, fourcc="MJPG"),
+        "third_person": OpenCVCameraConfig(index_or_path=2, fps=30, width=640, height=480, fourcc="MJPG"),
+    }
+    robot = SO101Follower(SO101FollowerConfig(port=PORT, id="zihao_follower_arm", cameras=cams))
+    robot.connect()
+    return robot
+
+
+def open_or_refuse_dataset():
+    import os
+    from lerobot.datasets import LeRobotDataset
+    if os.path.exists(f"{args.root}/meta/info.json"):
+        print(f"⚠️ {args.root} 已有数据集，续写模式")
+        return LeRobotDataset(args.repo, root=args.root)
+    if os.path.isdir(args.root):
+        print(f"⚠️ 残骨架 {args.root} 存在但无 meta/，删除重建")
+        import shutil
+        shutil.rmtree(args.root)
+    return LeRobotDataset.create(repo_id=args.repo, fps=FPS, features=make_features(),
+                                 root=args.root, use_videos=True)
+
+
+def verdict(obs):
+    c, _ = hc.green_centroid_rgb(obs["front"])
+    if c is None:
+        return "检测不足"
+    if BOX[0] < c[0] < BOX[2] and BOX[1] < c[1] < BOX[3]:
+        return "✅ 入盒"
+    return f"未入盒 ({c[0]:.0f},{c[1]:.0f})"
+
+
+def main():
+    if args.mine_only:
+        hc.mine_pregrasp_table()
+        return
+
+    table = hc.load_pregrasp_table()
+    hover_proj = hc.make_hover_proj(table)
+    lo, hi = table["joint_lo"], table["joint_hi"]
+
+    if args.dry_run:
+        from lerobot.cameras.opencv.camera_opencv import OpenCVCamera
+        from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
+        cam = OpenCVCamera(OpenCVCameraConfig(index_or_path=0, fps=30, width=640, height=480, fourcc="MJPG"))
+        cam.connect()
+        print("═══ 干跑：只连前摄，验证检测与预抓取计划（不连臂）═══")
+        try:
+            for i in range(6):
+                img = cam.read()
+                c, n = hc.green_centroid_rgb(img)
+                if c is None:
+                    print(f"  [{i}] 未检出绿块 (n_px={n})")
+                    continue
+                tgt = hc.nearest_pregrasp(c, table, k=args.k)
+                p = hover_proj(tgt[:5])
+                print(f"  [{i}] 积木 ({c[0]:.0f},{c[1]:.0f}) → 目标关节 {np.round(tgt, 1)} "
+                      f"回归预计积木位 ({p[0]:.0f},{p[1]:.0f}) 偏差 {np.linalg.norm(p - np.array(c)):.0f}px")
+        finally:
+            cam.disconnect()
+        print("干跑结束。偏差 <40px 即粗移动一次到位；更大也会被精伺服闭环补掉。")
+        return
+
+    # ═══ 真机 ═══
+    print("═══ 混合抓放（脚本伺服 + ACT 执行 + 录制 v4）═══")
+    print(f"  模型: {CKPT}")
+    print(f"  数据集: {args.repo} → {args.root}")
+    print(f"  关节限位 lo={lo.round(0)} hi={hi.round(0)}")
+    print(f"  伺服: 容差{SERVO_TOL_PX}px ≤{args.servo_iters}轮 步幅≤{SERVO_MAX_STEP_DEG}° | 策略段≤{POLICY_TIME_S}s")
+    print("  键盘: → 提前结束本集 | ← 作废重录 | Esc 收工")
+    input("\n⚠️ 确认机械臂工作区内无人手（策略段会闭合夹爪），回车开始首次运动...")
+
+    robot = connect_robot()
+    policy_pkg = load_policy(CKPT)
+    dataset = open_or_refuse_dataset()
+    from lerobot.utils.keyboard_input import init_keyboard_listener
+    listener, events = init_keyboard_listener()
+    start_q6 = obs_state6(robot.get_observation())
+    results = []
+    saved = 0
+    print(f"\n起点位形: {np.round(start_q6, 1)}（每集结束自动回这里）")
+    try:
+        from lerobot.datasets import VideoEncodingManager
+        with VideoEncodingManager(dataset):
+            for ep in range(args.episodes):
+                if events["stop_recording"]:
+                    break
+                print(f"\n── 第 {ep + 1}/{args.episodes} 集（把积木摆好，等检测）──")
+                block = None
+                for _ in range(5):
+                    obs = robot.get_observation()
+                    block = detect_block(obs)
+                    if block is not None:
+                        break
+                    time.sleep(0.5)
+                if block is None:
+                    print("  ❌ 5 次未检出绿块——摆正积木后按 n 重试本集 / q 收工")
+                    while True:
+                        if events["exit_early"]:
+                            events["exit_early"] = False
+                            break
+                        if events["stop_recording"]:
+                            break
+                        time.sleep(0.1)
+                    continue
+
+                tgt = hc.nearest_pregrasp(block, table, k=args.k)
+                print(f"  积木 ({block[0]:.0f},{block[1]:.0f}) → 预抓取 {np.round(tgt, 1)}")
+                print("  ⚠️ 臂开始运动，手移开！")
+                cur = obs_state6(robot.get_observation())
+                smooth_move_recorded(robot, dataset, cur, tgt, lo, hi)
+                q_end = pixel_servo(robot, dataset, hover_proj, lo, hi, events)
+                if q_end is None:
+                    print("  ❌ 伺服失败，弃集回起点")
+                    dataset.clear_episode_buffer()
+                    smooth_move(robot, obs_state6(robot.get_observation()), start_q6, lo, hi)
+                    continue
+                print("  ── ACT 接管 ──")
+                policy_phase(robot, dataset, policy_pkg, lo, hi, events)
+                if events["rerecord_episode"]:
+                    events["rerecord_episode"] = False
+                    print("  ← 作废本集，重录")
+                    dataset.clear_episode_buffer()
+                    smooth_move(robot, obs_state6(robot.get_observation()), start_q6, lo, hi)
+                    continue
+                try:
+                    dataset.save_episode()
+                    saved += 1
+                except ValueError:
+                    pass
+                last_obs = robot.get_observation()
+                results.append((saved, verdict(last_obs)))
+                print(f"  集完成: {verdict(last_obs)}（已存 {saved} 条）")
+                smooth_move(robot, obs_state6(last_obs), start_q6, lo, hi)
+    except KeyboardInterrupt:
+        print("\n⚠️ Ctrl-C：保存在途数据并安全退出")
+    finally:
+        with contextlib.suppress(Exception):
+            dataset.save_episode()
+        with contextlib.suppress(Exception):
+            dataset.finalize()
+        with contextlib.suppress(Exception):
+            listener.stop()
+        with contextlib.suppress(Exception):
+            robot.disconnect()
+
+    print(f"\n═══ 收工：存 {saved} 集 ═══")
+    for i, v in results:
+        print(f"  集{i}: {v}")
+
+
+if __name__ == "__main__":
+    main()
