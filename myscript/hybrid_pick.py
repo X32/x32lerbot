@@ -236,14 +236,21 @@ def connect_robot():
 
 
 def open_or_refuse_dataset():
+    import glob
     import os
+    import shutil
+    import pyarrow.parquet as pq
     from lerobot.datasets import LeRobotDataset
     if os.path.exists(f"{args.root}/meta/info.json"):
-        print(f"⚠️ {args.root} 已有数据集，续写模式")
-        return LeRobotDataset(args.repo, root=args.root)
+        eps_files = sorted(glob.glob(f"{args.root}/meta/episodes/chunk-*/file-*.parquet"))
+        n_eps = sum(pq.read_table(f).num_rows for f in eps_files)
+        if n_eps > 0:
+            print(f"⚠️ {args.root} 已有 {n_eps} 条，续写模式")
+            return LeRobotDataset(args.repo, root=args.root)
+        print("⚠️ 零 episode 空壳（上次弃集收尾），删除重建")
+        shutil.rmtree(args.root)
     if os.path.isdir(args.root):
         print(f"⚠️ 残骨架 {args.root} 存在但无 meta/，删除重建")
-        import shutil
         shutil.rmtree(args.root)
     return LeRobotDataset.create(repo_id=args.repo, fps=FPS, features=make_features(),
                                  root=args.root, use_videos=True)
