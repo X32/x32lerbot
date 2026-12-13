@@ -216,9 +216,15 @@ class EpisodicStrategy(RolloutStrategy):
 
                         continue
 
-                    dataset.save_episode()
-                    recorded_episodes += 1
-                    timer.log_episode_summary(f"episode {dataset.num_episodes}")
+                    try:
+                        dataset.save_episode()
+                    except ValueError:
+                        # Empty buffer (e.g. end-episode keypress landed during the
+                        # reset period before any frame was recorded): nothing to save.
+                        pass
+                    else:
+                        recorded_episodes += 1
+                        timer.log_episode_summary(f"episode {dataset.num_episodes}")
             finally:
                 # Save any frames buffered in the current episode so an unexpected
                 # exception or KeyboardInterrupt does not silently drop recorded data.

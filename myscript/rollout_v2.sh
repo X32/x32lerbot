@@ -17,8 +17,9 @@
 set -e
 cd /mnt/nvme01/workplace/lerobot
 
-ROOT=/mnt/nvme_data/huggingface_cache/lerobot/zihao/rollout_task1v3
-TOTAL=20
+DS="${DS:-task1v3}"    # 数据集名后缀；重开新验证批: DS=task1v3b TOTAL=10 bash myscript/rollout_v2.sh
+ROOT=/mnt/nvme_data/huggingface_cache/lerobot/zihao/rollout_$DS
+TOTAL="${TOTAL:-20}"   # 默认20；单条验证: TOTAL=21 bash myscript/rollout_v2.sh（已有20条,再录1条）
 
 CAMERAS=$(PYTHONPATH= uv run --no-sync python myscript/preflight_cameras.py) || {
     echo "❌ 相机自检未通过，未开始。按上面 [自检] 提示处理后重跑。" >&2
@@ -28,10 +29,13 @@ echo "✓ 相机映射: $CAMERAS"
 
 # 已有部分数据 → 续录剩余条数（episodic 按本次会话计数，必须扣掉已有的）
 if [ -d "$ROOT/meta" ]; then
+    # os._exit(0) 跳过解释器退出清理 —— pyarrow 26.0.1 线程池偶发退出死锁（12线程futex挂起）
     HAVE=$(PYTHONPATH= uv run --no-sync python -c "
+import os
 from glob import glob
 import pandas as pd
-print(len(pd.concat(pd.read_parquet(f, columns=['episode_index']) for f in glob('$ROOT/meta/episodes/chunk-*/file-*.parquet'))))")
+print(len(pd.concat(pd.read_parquet(f, columns=['episode_index']) for f in glob('$ROOT/meta/episodes/chunk-*/file-*.parquet'))), flush=True)
+os._exit(0)")
     LEFT=$((TOTAL - HAVE))
     if [ "$LEFT" -le 0 ]; then
         echo "已有 $HAVE 条 ≥ $TOTAL 条，无需再录。直接判卷："
@@ -56,7 +60,7 @@ PYTHONPATH= uv run --no-sync lerobot-rollout \
     --robot.cameras="$CAMERAS" \
     --policy.path=outputs/train/act_task1v3_s67_seed1000/checkpoints/030000/pretrained_model \
     --policy.temporal_ensemble_coeff=0.01 --policy.n_action_steps=1 \
-    --dataset.repo_id=zihao/rollout_task1v3 \
+    --dataset.repo_id=zihao/rollout_$DS \
     --dataset.single_task="拿起桌上的积木放进盒子" \
     --dataset.episode_time_s=60 --dataset.reset_time_s=10 \
     --dataset.push_to_hub=false --dataset.no_stamp=true \
