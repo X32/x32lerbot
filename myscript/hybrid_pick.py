@@ -249,7 +249,7 @@ def open_or_refuse_dataset():
         n_eps = sum(pq.read_table(f).num_rows for f in eps_files)
         if n_eps > 0:
             print(f"⚠️ {args.root} 已有 {n_eps} 条，续写模式")
-            return LeRobotDataset(args.repo, root=args.root)
+            return LeRobotDataset.resume(args.repo, root=args.root)
         print("⚠️ 零 episode 空壳（上次弃集收尾），删除重建")
         shutil.rmtree(args.root)
     if os.path.isdir(args.root):
