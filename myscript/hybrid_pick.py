@@ -35,7 +35,8 @@ DATASET_REPO = "zihao/hybrid_task1_v4"
 DATASET_ROOT = "/mnt/nvme_data/huggingface_cache/lerobot/zihao/hybrid_task1_v4"
 PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5CBC431912-if00"
 BOX = (305, 245, 395, 330)          # 入盒判定区（前摄像素，track_block_green 同款）
-SERVO_TOL_PX = 15.0
+SERVO_TOL_PX = 25.0              # 悬停回归噪声底 ~20px（CV中位），15px 永远够不着
+SERVO_PLATEAU_PX = 40.0          # 残差低于此且连续3轮无改善(≥2px) = 到噪声底，接受
 SERVO_LOST_LIMIT = 5
 SERVO_MAX_STEP_DEG = 3.0
 POLICY_TIME_S = 40.0
@@ -47,7 +48,7 @@ ap.add_argument("--episodes", type=int, default=10)
 ap.add_argument("--dry-run", action="store_true", help="只连相机验证检测与计划，不连臂")
 ap.add_argument("--mine-only", action="store_true", help="离线挖掘预抓取表后退出")
 ap.add_argument("--k", type=int, default=1, help="预抓取 k 近邻数（默认1，混合关节会因FK非线性漂移）")
-ap.add_argument("--servo-iters", type=int, default=20)
+ap.add_argument("--servo-iters", type=int, default=30)
 ap.add_argument("--repo", default=DATASET_REPO)
 ap.add_argument("--root", default=DATASET_ROOT)
 args = ap.parse_args()
@@ -129,6 +130,7 @@ def pixel_servo(robot, dataset, hover_proj, lo, hi, events, block_start):
     ARRIVED_OCC_PX = 45.0
     lost = 0
     err_norm = float("nan")
+    hist = []
     for it in range(args.servo_iters):
         if events["exit_early"] or events["stop_recording"]:
             return None
@@ -152,6 +154,11 @@ def pixel_servo(robot, dataset, hover_proj, lo, hi, events, block_start):
         err_norm = float(np.linalg.norm(err))
         if err_norm <= SERVO_TOL_PX:
             print(f"    [伺服 {it}] ✅ 收敛 残差 {err_norm:.0f}px")
+            return q
+        hist.append(err_norm)
+        if len(hist) >= 4 and err_norm < SERVO_PLATEAU_PX \
+                and max(hist[-4:]) - min(hist[-4:]) < 2.0:
+            print(f"    [伺服 {it}] ✅ 噪声底到达（残差 {err_norm:.0f}px，近4轮无改善）")
             return q
         J = np.zeros((2, 5))
         for j in range(5):
@@ -316,6 +323,7 @@ def main():
     start_q6 = obs_state6(robot.get_observation())
     results = []
     saved = 0
+    failed = 0
     print(f"\n起点位形: {np.round(start_q6, 1)}（每集结束自动回这里）")
     try:
         from lerobot.datasets import VideoEncodingManager
@@ -360,16 +368,25 @@ def main():
                     events["rerecord_episode"] = False
                     print("  ← 作废本集，重录")
                     dataset.clear_episode_buffer()
+                    failed += 1
                     smooth_move(robot, obs_state6(robot.get_observation()), start_q6, lo, hi)
+                    continue
+                last_obs = robot.get_observation()
+                v = verdict(last_obs)
+                if "入盒" not in v:
+                    # v4 训练数据质量闸：失败集不存（毒数据）
+                    print(f"  ❌ 未成功（{v}），弃集不存（v4 只收成功演示）")
+                    failed += 1
+                    dataset.clear_episode_buffer()
+                    smooth_move(robot, obs_state6(last_obs), start_q6, lo, hi)
                     continue
                 try:
                     dataset.save_episode()
                     saved += 1
                 except ValueError:
                     pass
-                last_obs = robot.get_observation()
-                results.append((saved, verdict(last_obs)))
-                print(f"  集完成: {verdict(last_obs)}（已存 {saved} 条）")
+                results.append((saved, v))
+                print(f"  集完成: {v}（已存 {saved} 条 / 弃 {failed} 条）")
                 smooth_move(robot, obs_state6(last_obs), start_q6, lo, hi)
     except KeyboardInterrupt:
         print("\n⚠️ Ctrl-C：保存在途数据并安全退出")
@@ -383,7 +400,7 @@ def main():
         with contextlib.suppress(Exception):
             robot.disconnect()
 
-    print(f"\n═══ 收工：存 {saved} 集 ═══")
+    print(f"\n═══ 收工：存 {saved} 集 / 弃 {failed} 集（只存成功演示）═══")
     for i, v in results:
         print(f"  集{i}: {v}")
 
