@@ -237,10 +237,11 @@ def grasp_manoeuvre(robot, dataset, q_end, grasp_q, lo, hi, events, block_start,
         record_frame(dataset, obs, np.array(list(sent.values())))
         return obs, obs_state6(obs), sent
 
-    def tripwire(obs):
+    def tripwire_dist(obs):
+        """积木相对 block_start 的位移（px）；不可见返回 None。"""
         c, _ = hc.green_centroid_rgb(obs["front"])
-        return (c is not None
-                and np.linalg.norm(np.array(c) - block_start) > SERVO_DISTURB_PX)
+        return (None if c is None
+                else float(np.linalg.norm(np.array(c) - block_start)))
 
     def remeasure(seconds=0.8):
         for _ in range(int(seconds * FPS)):
@@ -252,14 +253,21 @@ def grasp_manoeuvre(robot, dataset, q_end, grasp_q, lo, hi, events, block_start,
         return None
 
     def funnel_descend(budget):
-        """开爪下压+漏斗闭合。前段带接触感知与恢复。False = 应弃集。"""
+        """开爪下压+漏斗闭合。False = 应弃集。
+
+        两种扰动事件，同一恢复路径（回撤 35% → 重测 → 对准 → 续压），
+        预算共用（默认 1 次）：
+          - 接触：电机滞后 >5° 连续 2 帧（压到积木，位移还小）
+          - 轻擦：积木位移 >15px（碰了一下滑走）——恢复而非弃集；
+            位移 >40px 疑似碰倒/推飞，直接弃集
+        """
         nonlocal block_start
         contacts = 0
         while True:
             cur = obs_state6(robot.get_observation())
             n = max(int(PRESS_S * FPS), 1)
             streak = 0
-            hit = False
+            reason, brush_d = None, 0.0
             for i in range(1, n + 1):
                 if events["exit_early"] or events["stop_recording"]:
                     return False
@@ -270,22 +278,30 @@ def grasp_manoeuvre(robot, dataset, q_end, grasp_q, lo, hi, events, block_start,
                         35.0 + (GRIP_CMD - 35.0) * (t - CLOSE_FROM) / (1 - CLOSE_FROM))
                 q = clamp6(np.concatenate([q5, [grip]]), lo, hi)
                 obs, oq, sent = step_record(q)
-                if tripwire(obs):
-                    print(f"    [下压] ❌ 积木位移 >{SERVO_DISTURB_PX:.0f}px，弃集")
+                d = tripwire_dist(obs)
+                if d is not None and d > 40.0:
+                    print(f"    [下压] ❌ 积木位移 {d:.0f}px——疑似碰倒/推飞，弃集")
                     return False
+                if d is not None and d > SERVO_DISTURB_PX:
+                    reason, brush_d = "brush", d
+                    break
                 if t < CLOSE_FROM:
                     streak = streak + 1 if contact_lag(sent, oq) > CONTACT_LAG_DEG else 0
                     if streak >= 2:
-                        hit = True
+                        reason = "contact"
                         break
                 time.sleep(max(0.0, 1 / FPS - (time.perf_counter() - t0)))
-            if not hit:
+            if reason is None:
                 return True
             contacts += 1
             if contacts > budget:
-                print(f"    [下压] ❌ 接触 {contacts} 次未缓解，弃集")
+                print(f"    [下压] ❌ 扰动恢复预算用尽（{contacts - 1} 次恢复后仍扰动），弃集")
                 return False
-            print(f"    [下压] ⚡ 接触（滞后 >{CONTACT_LAG_DEG:.0f}°）→ 回撤重测")
+            if reason == "contact":
+                print(f"    [下压] ⚡ 接触（滞后 >{CONTACT_LAG_DEG:.0f}°）→ 回撤重测")
+            else:
+                print(f"    [下压] ⚡ 轻擦积木（位移 {brush_d:.0f}px）→ 回撤重测再对准")
+            old_bs = block_start.copy()
             oq = obs_state6(robot.get_observation())
             back = clamp6(oq + (cur - oq) * 0.35, lo, hi)
             smooth_move_recorded(robot, dataset, oq, back, lo, hi, duration_s=0.5)
@@ -295,6 +311,20 @@ def grasp_manoeuvre(robot, dataset, q_end, grasp_q, lo, hi, events, block_start,
                 print("    [下压] ❌ 回撤后看不见积木，弃集")
                 return False
             block_start = nb
+            dpx = nb - old_bs
+            if float(np.linalg.norm(dpx)) > 2.0:
+                # 积木被推动：下压目标随积木平移（抓取回归雅可比一阶迁移），
+                # 否则续压仍收敛到旧位 = 对空气下压（预存 bug，接触场景因
+                # 积木没动而侥幸无害）
+                Jg = np.zeros((2, 5))
+                for j in range(5):
+                    qp, qm = tgt5.copy(), tgt5.copy()
+                    qp[j] += 2.0
+                    qm[j] -= 2.0
+                    Jg[:, j] = (proj(qp) - proj(qm)) / 4.0
+                dq_t = np.linalg.solve(Jg.T @ Jg + 2.0 * np.eye(5), Jg.T @ dpx)
+                tgt5[:] = np.clip(tgt5 + dq_t, lo[:5], hi[:5])
+                print(f"    [下压]   下压目标随积木平移 {float(np.linalg.norm(dpx)):.0f}px")
             qn, block_start = lateral_nudge(robot, dataset, proj, lo, hi, events,
                                             block_start)
             if qn is None:
