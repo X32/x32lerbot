@@ -324,6 +324,7 @@ def main():
     results = []
     saved = 0
     failed = 0
+    ep_passed = False   # 判卷通过才置 True——finally 兜底存盘以此为准（防 Esc/崩溃旁路存毒数据）
     print(f"\n起点位形: {np.round(start_q6, 1)}（每集结束自动回这里）")
     try:
         from lerobot.datasets import VideoEncodingManager
@@ -332,6 +333,7 @@ def main():
                 if events["stop_recording"]:
                     break
                 print(f"\n── 第 {ep + 1}/{args.episodes} 集（把积木摆好，等检测）──")
+                ep_passed = False
                 block = None
                 for _ in range(5):
                     obs = robot.get_observation()
@@ -380,6 +382,7 @@ def main():
                     dataset.clear_episode_buffer()
                     smooth_move(robot, obs_state6(last_obs), start_q6, lo, hi)
                     continue
+                ep_passed = True
                 try:
                     dataset.save_episode()
                     saved += 1
@@ -391,8 +394,12 @@ def main():
     except KeyboardInterrupt:
         print("\n⚠️ Ctrl-C：保存在途数据并安全退出")
     finally:
-        with contextlib.suppress(Exception):
-            dataset.save_episode()
+        if ep_passed:
+            # 只兜"判卷已通过但 save 未落地"的崩溃窗口；未判卷的在途帧按质量闸丢弃
+            with contextlib.suppress(Exception):
+                dataset.save_episode()
+        else:
+            print("  [收尾] 在途帧未经判卷，按 v4 质量闸丢弃（只存成功演示）")
         with contextlib.suppress(Exception):
             dataset.finalize()
         with contextlib.suppress(Exception):
