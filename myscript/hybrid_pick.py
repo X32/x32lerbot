@@ -337,21 +337,34 @@ def grasp_manoeuvre(robot, dataset, q_end, grasp_q, lo, hi, events, block_start,
                 tgt5[:] = grasp_q[:5]
         if not funnel_descend(budget=1):
             return False
-        # 提离验证：升 2.5cm，看积木是否还在原地（原地=空抓）
+        # 提离验证：升 2.5cm，看积木是否还在原地（原地=空抓）。
+        # 遮挡加固：臂悬在积木上方时视线被挡是常态——"看不见"不能直接当
+        # 成功（空抓+被挡=假阳性）。看见积木远离原地（在爪里）立即确认；
+        # 看不见则等 2s 让瞬时遮挡散去；仍不见才判成功并打警告（判卷闸兜底）。
         cur = obs_state6(robot.get_observation())
         lift_q = np.concatenate([hc.raised_hover_variant(cur[:5], lo, hi, 0.025),
                                  [GRIP_CMD]])
         smooth_move_recorded(robot, dataset, cur, lift_q, lo, hi, duration_s=0.7)
-        miss = False
-        for _ in range(int(0.6 * FPS)):
+        miss, saw_hold, ever_saw = False, False, False
+        for _ in range(int(2.0 * FPS)):
             obs = robot.get_observation()
             c, _ = hc.green_centroid_rgb(obs["front"])
-            if c is not None and np.linalg.norm(np.array(c) - block_start) <= SERVO_DISTURB_PX:
-                miss = True
-                break
+            if c is not None:
+                ever_saw = True
+                d = float(np.linalg.norm(np.array(c) - block_start))
+                if d <= SERVO_DISTURB_PX:
+                    miss = True
+                    break
+                if d > 40.0:          # 积木明显离开原地 = 被提在爪里
+                    saw_hold = True
+                    break
             time.sleep(1 / FPS)
         if not miss:
-            print("    [验证] ✅ 积木已离位（提离成功）")
+            if saw_hold:
+                print("    [验证] ✅ 积木已在爪中（提离成功）")
+            else:
+                warn = "" if ever_saw else "（全程未见积木，可能被挡——判卷闸兜底）"
+                print(f"    [验证] ✅ 积木已离位（提离成功）{warn}")
             return True
         print("    [验证] ❌ 积木还在原地 = 空抓")
     return False
