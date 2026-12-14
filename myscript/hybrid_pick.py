@@ -51,7 +51,9 @@ SERVO_DISTURB_PX = 15.0      # 伺服中积木位移超此值→已被夹爪碰�
 CONTACT_LAG_DEG = 5.0        # 下发-实测关节差超此值连续2帧=被挡住（无需力传感器）
 GRIP_CMD = 8.0               # 漏斗闭合目标：空爪闭到 8；夹住积木会被卡在 6-22（演示稳态）
 PRESS_S = 2.4                # 开爪下压+漏斗闭合总时长
-CLOSE_FROM = 0.6             # 行程 60% 处开始合爪（人类同款：边降边合，指尖兜住积木）
+CLOSE_FROM = 0.75            # 行程 75% 处开始合爪。伺服站上移后行程 ~2cm，0.6 会让
+                             # 手指在积木顶上方就收窄、偏移时把块推离；人类是最后
+                             # 几毫米才收（交叉时 grip 才 ~19，站→抓全程开爪）
 POLICY_TIME_S = 40.0
 FPS = 30
 GRIP_DONE_OPEN = 30.0               # 夹爪 >30 视为张开（入盒完成判据之一）
@@ -139,14 +141,17 @@ def contact_lag(sent, obs_q):
 
 
 def lateral_nudge(robot, dataset, proj, lo, hi, events, block_start,
-                  iters=10, max_step=1.2, tol=20.0):
+                  iters=10, max_step=1.2, tol=25.0):
     """抓取深度的横向微调（抓取位回归闭环）。返回 (q6|None, block_start)。
 
-    步幅≤1.2°/轮、接触滞后即停、单轮下探>0.5mm 缩步、累计>0.8cm 弃、
+    步幅≤1.2°/轮、接触滞后即停、单轮下探>1.5mm 缩步、累计>0.8cm 弃、
     积木位移>15px 弃；可见时刷新积木位（供接触后使用）。
+    容差 25px 与平台接受 45px 定在抓取回归噪声底之上（中位20/P90 107，
+    问题5教训：容差低于噪声底=物理上够不着）；6 轮无 ≥3px 改善快速失败。
     """
     block_start = np.array(block_start, float)
     lost, z0, hist = 0, None, []
+    best_err, best_it = float("inf"), 0
     err_norm = float("nan")
     for it in range(iters):
         if events["exit_early"] or events["stop_recording"]:
@@ -175,9 +180,14 @@ def lateral_nudge(robot, dataset, proj, lo, hi, events, block_start,
             print(f"    [微调 {it}] ✅ 残差 {err_norm:.0f}px")
             return q, block_start
         hist.append(err_norm)
-        if len(hist) >= 4 and err_norm < 30 and max(hist[-4:]) - min(hist[-4:]) < 2.0:
+        if len(hist) >= 4 and err_norm < 45 and max(hist[-4:]) - min(hist[-4:]) < 2.0:
             print(f"    [微调 {it}] ✅ 噪声底（残差 {err_norm:.0f}px）")
             return q, block_start
+        if err_norm < best_err - 3.0:
+            best_err, best_it = err_norm, it
+        elif it - best_it >= 6:
+            print(f"    [微调 {it}] ❌ 卡墙：残差 {err_norm:.0f}px 已 {it - best_it} 轮无改善")
+            return None, block_start
         J = np.zeros((2, 5))
         for j in range(5):
             qp, qm = q[:5].copy(), q[:5].copy()
@@ -189,8 +199,8 @@ def lateral_nudge(robot, dataset, proj, lo, hi, events, block_start,
                      -max_step, max_step)
         q_cmd = clamp6(np.concatenate([q[:5] + dq, [q[5]]]), lo, hi)
         z_cur, z_cmd = hc.fk_tip(q[:5])[2], hc.fk_tip(q_cmd[:5])[2]
-        if z_cur - z_cmd > 0.0005:                    # 单轮下探超 0.5mm 缩步
-            dq *= 0.0005 / (z_cur - z_cmd)
+        if z_cur - z_cmd > 0.0015:                    # 单轮下探超 1.5mm 缩步（0.5mm
+            dq *= 0.0015 / (z_cur - z_cmd)            # 会掐死深度处的横向耦合步）
             q_cmd = clamp6(np.concatenate([q[:5] + dq, [q[5]]]), lo, hi)
         if z0 - hc.fk_tip(q_cmd[:5])[2] > 0.008:      # 累计下探 >0.8cm 弃
             print(f"    [微调 {it}] ❌ 累计下探超限")
@@ -206,15 +216,20 @@ def lateral_nudge(robot, dataset, proj, lo, hi, events, block_start,
     return None, block_start
 
 
-def grasp_manoeuvre(robot, dataset, q_end, grasp_q, lo, hi, events, block_start, proj):
+def grasp_manoeuvre(robot, dataset, q_end, grasp_q, lo, hi, events, block_start,
+                    proj, station_q=None, station_proj=None):
     """抓取机动：开爪下压（接触感知）→ 漏斗闭合 → 提离验证。成功返回 True。
 
-    - 漏斗闭合 = 下压最后 40% 行程边降边合爪（人类同款），指尖把积木兜进掌心
+    - 漏斗闭合 = 下压最后 25% 行程边降边合爪（人类在最后几毫米才收），
+      指尖把积木兜进掌心
     - 接触（前段）→ 回撤 35% → 重测积木 → 横向微调 → 续压（预算 1 次/轮）
-    - 空抓（提离后积木还在原地）→ 重开爪 → 重测 → 微调 → 重来（共 ≤3 轮）
+    - 空抓（提离后积木还在原地）→ 升回伺服站重伺服（站高位可见、不接触，
+      已验证收敛快）→ 修正迁移到抓取位 → 重下压（共 ≤3 轮）。深度处横向
+      爬行已证不可靠（(197,357) 微调 10 轮卡 46px），弃用。
     """
     block_start = np.array(block_start, float)
     tgt5 = np.asarray(grasp_q[:5], float)
+    base_grasp5 = tgt5.copy()       # 抓取位基准（重伺服后重新迁移修正用）
 
     def step_record(q_cmd):
         sent = robot.send_action(as_action(q_cmd))
@@ -287,20 +302,37 @@ def grasp_manoeuvre(robot, dataset, q_end, grasp_q, lo, hi, events, block_start,
 
     for attempt in range(3):
         if attempt > 0:
-            print(f"    [空抓恢复 {attempt}/2] 重开爪 → 重测 → 微调 → 重来")
+            print(f"    [空抓恢复 {attempt}/2] 升回伺服站 → 重测 → 重伺服 → 重下压")
             cur = obs_state6(robot.get_observation())
-            ro = clamp6(np.concatenate([cur[:5], [35.0]]), lo, hi)
-            smooth_move_recorded(robot, dataset, cur, ro, lo, hi, duration_s=0.5)
-            time.sleep(0.3)
-            nb = remeasure(1.2)
-            if nb is None:
-                print("    [空抓恢复] ❌ 看不见积木，弃集")
-                return False
-            block_start = nb
-            qn, block_start = lateral_nudge(robot, dataset, proj, lo, hi, events,
-                                            block_start)
-            if qn is None:
-                return False
+            if station_q is None or station_proj is None:
+                # 兼容路径：无站位信息时退回深度微调
+                ro = clamp6(np.concatenate([cur[:5], [35.0]]), lo, hi)
+                smooth_move_recorded(robot, dataset, cur, ro, lo, hi, duration_s=0.5)
+                time.sleep(0.3)
+                nb = remeasure(1.2)
+                if nb is None:
+                    print("    [空抓恢复] ❌ 看不见积木，弃集")
+                    return False
+                block_start = nb
+                qn, block_start = lateral_nudge(robot, dataset, proj, lo, hi, events,
+                                                block_start)
+                if qn is None:
+                    return False
+            else:
+                # 升回伺服站（高位、开爪）→ 重测 → 站位伺服 → 修正迁移到抓取位
+                up = clamp6(np.concatenate([station_q[:5], [35.0]]), lo, hi)
+                smooth_move_recorded(robot, dataset, cur, up, lo, hi, duration_s=0.8)
+                time.sleep(0.3)
+                nb = remeasure(1.2)
+                if nb is None:
+                    print("    [空抓恢复] ❌ 看不见积木，弃集")
+                    return False
+                block_start = nb
+                qn = pixel_servo(robot, dataset, station_proj, lo, hi, events, block_start)
+                if qn is None:
+                    return False
+                grasp_q[:5] = base_grasp5 + (qn[:5] - station_q[:5])
+                tgt5[:] = grasp_q[:5]
         if not funnel_descend(budget=1):
             return False
         # 提离验证：升 2.5cm，看积木是否还在原地（原地=空抓）
@@ -627,7 +659,8 @@ def main():
                 grasp_q[5] = GRIP_CMD
                 print("  ── 抓取机动（下压→漏斗闭合→提离验证）──")
                 grasped = grasp_manoeuvre(robot, dataset, q_end, grasp_q, lo, hi,
-                                          events, np.array(block, float), grasp_proj)
+                                          events, np.array(block, float), grasp_proj,
+                                          station_q=tgt, station_proj=station_proj)
                 if not grasped:
                     print("  ❌ 抓取机动失败，弃集回起点")
                     dataset.clear_episode_buffer()
