@@ -183,17 +183,19 @@ def mine_pregrasp_table(out_path=PREGRASP_PATH, verbose=True):
         print(f"对应点: {len(Xj)} 个（{len(set(ep_ids))} 条）")
 
     def hover_of(e, s):
-        """闭爪交叉点回扫最近的开爪悬停帧 → 6关节，或 None。
+        """闭爪交叉点 → (悬停6关节, 抓取6关节)，或 None。
 
-        判据（数据驱动，不依赖 FK 投影）：悬停帧取"交叉点前最后一段夹爪 ≥25 的帧"
-        里，**观测质心存在且离静止位最近**的一帧 ±30 帧窗的中位关节（抗单帧抖动）。
+        悬停位 = 交叉点回扫最后一段开爪(≥25)帧的前 15 帧均值（约0.5s，悬停段）。
+        抓取位 = 交叉点 ±2 帧均值——人类在这个格子**抓成功的真实深度**，
+        供脚本下压用（ACT 下压不足是已知弱项，脚本替它压到位）。
         """
         cross = np.nonzero((s[:-1, 5] >= GRIP_CROSS) & (s[1:, 5] < GRIP_CROSS))[0] + 1
         for i in cross:
             for j in range(min(i - 1, len(s) - 1), max(i - 1 - 60, -1), -1):
                 if s[j, 5] < GRIP_OPEN:
                     continue
-                return s[max(j - 15, 0):j + 1].mean(0)  # 悬停段中位平均（约0.5s）
+                return (s[max(j - 15, 0):j + 1].mean(0),
+                        s[max(i - 2, 0):i + 3].mean(0))
         return None
 
     rows, eps = [], []
@@ -202,13 +204,14 @@ def mine_pregrasp_table(out_path=PREGRASP_PATH, verbose=True):
             continue
         h = hover_of(e, s)
         if h is not None:
-            rows.append((rest[e], h))
+            rows.append((rest[e], h[0], h[1]))
             eps.append(e)
     if not rows:
         raise RuntimeError("预抓取挖掘结果为空——检查数据与缓存")
 
     block_xy = np.array([r[0] for r in rows], np.float32)
     joints = np.array([r[1] for r in rows], np.float32)
+    grasp_joints = np.array([r[2] for r in rows], np.float32)
 
     # 悬停回归: hover 5关节 → block 像素（21 特征 + ridge），按条 5 折 CV
     J5, Y = joints[:, :5].astype(float), block_xy.astype(float)
@@ -228,10 +231,26 @@ def mine_pregrasp_table(out_path=PREGRASP_PATH, verbose=True):
     errs = np.concatenate(errs)
     Wh = np.linalg.solve(F.T @ F + 1e-6 * np.eye(F.shape[1]), F.T @ Y)
 
+    # 抓取位回归: grasp 5关节 → block 像素（抓取深度处的伺服反馈，同法同折）
+    # 悬停回归在深度处是外推（系统性偏差的来源），深度修正必须用深度处拟合的回归
+    Fg = feats5(grasp_joints[:, :5].astype(float))
+    errg = []
+    for k in range(5):
+        te = ueps[folds == k]
+        if len(te) == 0:
+            continue
+        m = np.isin(eps_arr, te)
+        Wg_k = np.linalg.solve(Fg[~m].T @ Fg[~m] + 1e-6 * np.eye(Fg.shape[1]),
+                               Fg[~m].T @ Y[~m])
+        errg.append(np.linalg.norm(Fg[m] @ Wg_k - Y[m], axis=1))
+    errg = np.concatenate(errg)
+    Wg = np.linalg.solve(Fg.T @ Fg + 1e-6 * np.eye(Fg.shape[1]), Fg.T @ Y)
+
     allS = np.concatenate(list(states.values()))
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     np.savez_compressed(out_path, block_xy=block_xy, joints=joints,
-                        ep=np.array(eps), W_hover=Wh,
+                        grasp_joints=grasp_joints,
+                        ep=np.array(eps), W_hover=Wh, W_grasp=Wg,
                         joint_lo=allS.min(0) - 5, joint_hi=allS.max(0) + 5,
                         offsets=FK_OFFSETS)
     if verbose:
@@ -239,6 +258,7 @@ def mine_pregrasp_table(out_path=PREGRASP_PATH, verbose=True):
         print(f"  block_xy 覆盖: x[{block_xy[:,0].min():.0f},{block_xy[:,0].max():.0f}] "
               f"y[{block_xy[:,1].min():.0f},{block_xy[:,1].max():.0f}]")
         print(f"  悬停回归 CV（关节→积木像素）: 中位 {np.median(errs):.0f}px  P90 {np.percentile(errs,90):.0f}px")
+        print(f"  抓取回归 CV（深度处伺服用）: 中位 {np.median(errg):.0f}px  P90 {np.percentile(errg,90):.0f}px")
         print(f"  关节限位 lo={ (allS.min(0)-5).round(0) }  hi={ (allS.max(0)+5).round(0) }")
         print(f"  已存 {out_path}")
     return out_path
@@ -251,22 +271,37 @@ def load_pregrasp_table(path=PREGRASP_PATH):
     return {k: z[k] for k in z.files}
 
 def make_hover_proj(table):
-    """悬停回归投影：5 关节 → 预计积木位置像素（伺服反馈用）。"""
+    """悬停回归投影：5 关节 → 预计积木位置像素（悬停高度伺服反馈用）。"""
     W = table["W_hover"]
     def hover_proj(q5):
         return (feats5(np.atleast_2d(np.asarray(q5, float))) @ W).ravel()
     return hover_proj
 
+def make_grasp_proj(table):
+    """抓取位回归投影：抓取深度处的横向伺服反馈（悬停回归在深度处是外推，勿用）。"""
+    W = table["W_grasp"]
+    def grasp_proj(q5):
+        return (feats5(np.atleast_2d(np.asarray(q5, float))) @ W).ravel()
+    return grasp_proj
+
 def nearest_pregrasp(block_xy, table, k=1, grip_open=35.0):
-    """最近邻演示悬停位 → 目标 6 关节（k=1：FK 非线性，混合关节会漂）。"""
+    """最近邻演示 → (悬停6关节, 抓取6关节)。
+
+    k=1：FK 非线性，混合关节会漂。抓取位=该演示闭爪交叉位（真实抓取深度），
+    夹爪通道覆写为开爪 grip_open（下压时保持开爪，闭合交给 ACT）。
+    """
     d = np.linalg.norm(table["block_xy"] - np.asarray(block_xy, float), axis=1)
     k = min(k, len(d))
     idx = np.argsort(d)[:k]
     if k == 1:
         q = table["joints"][idx[0]].astype(float)
+        qg = table["grasp_joints"][idx[0]].astype(float)
     else:
         w = 1.0 / (d[idx] + 1e-6)
         w /= w.sum()
         q = (w @ table["joints"][idx]).astype(float)
+        qg = (w @ table["grasp_joints"][idx]).astype(float)
     q[5] = grip_open
-    return np.clip(q, table["joint_lo"], table["joint_hi"])
+    qg[5] = grip_open
+    lo, hi = table["joint_lo"], table["joint_hi"]
+    return np.clip(q, lo, hi), np.clip(qg, lo, hi)
