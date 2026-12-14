@@ -319,16 +319,18 @@ def grasp_manoeuvre(robot, dataset, q_end, grasp_q, lo, hi, events, block_start,
                 if qn is None:
                     return False
             else:
-                # 升回伺服站（高位、开爪）→ 重测 → 站位伺服 → 修正迁移到抓取位
+                # 升回伺服站（高位、开爪）→ 侧移让出视线重测（站悬在积木上方
+                # 时原地重测测的是自己的影子）→ 站位伺服 → 修正迁移到抓取位
                 up = clamp6(np.concatenate([station_q[:5], [35.0]]), lo, hi)
                 smooth_move_recorded(robot, dataset, cur, up, lo, hi, duration_s=0.8)
                 time.sleep(0.3)
-                nb = remeasure(1.2)
+                nb = side_step_measure(robot, dataset, station_proj, lo, hi, events,
+                                       block_start)
                 if nb is None:
-                    print("    [空抓恢复] ❌ 看不见积木，弃集")
+                    print("    [空抓恢复] ❌ 侧移后仍看不见积木，弃集")
                     return False
                 block_start = nb
-                qn = pixel_servo(robot, dataset, station_proj, lo, hi, events, block_start)
+                qn, _ = pixel_servo(robot, dataset, station_proj, lo, hi, events, block_start)
                 if qn is None:
                     return False
                 grasp_q[:5] = base_grasp5 + (qn[:5] - station_q[:5])
@@ -366,6 +368,51 @@ def block_in_box_done(obs):
             and obs["gripper.pos"] > GRIP_DONE_OPEN)
 
 
+def side_step_measure(robot, dataset, station_proj, lo, hi, events, block_start,
+                      offset_px=80.0):
+    """侧移让出视线后重测积木。返回实测位置或 None。
+
+    前摄从斜上方看桌面，夹爪悬在积木正上方时恰好卡在视线锥里（"看不见"
+    =悬在其上，遮挡到达判定的物理成因）——此时在原地重测永远测不到。
+    侧移 ~80px 让夹爪离开视线锥，积木可见后重测；两个方向都试。
+    """
+    block_start = np.array(block_start, float)
+    order = (1.0, -1.0) if block_start[0] + offset_px < 600 else (-1.0, 1.0)
+    for sgn in order:
+        if events["exit_early"] or events["stop_recording"]:
+            return None
+        tgt_px = block_start + np.array([sgn * offset_px, 0.0])
+        if not (20 < tgt_px[0] < 620 and 60 < tgt_px[1] < 460):
+            continue
+        q = obs_state6(robot.get_observation())[:5].astype(float)
+        for _ in range(12):
+            err = station_proj(q) - tgt_px
+            if float(np.linalg.norm(err)) <= 8.0:
+                break
+            J = np.zeros((2, 5))
+            for j in range(5):
+                qp, qm = q.copy(), q.copy()
+                qp[j] += 2.0
+                qm[j] -= 2.0
+                J[:, j] = (station_proj(qp) - station_proj(qm)) / 4.0
+            dq = np.clip(np.linalg.solve(J.T @ J + 2.0 * np.eye(5), J.T @ (-err)),
+                         -4.0, 4.0)
+            q = np.clip(q + dq, lo[:5], hi[:5])
+        cur = obs_state6(robot.get_observation())
+        side6 = clamp6(np.concatenate([q, [35.0]]), lo, hi)
+        smooth_move_recorded(robot, dataset, cur, side6, lo, hi, duration_s=0.5)
+        time.sleep(0.3)
+        for _ in range(int(1.5 * FPS)):
+            obs = robot.get_observation()
+            c, _ = hc.green_centroid_rgb(obs["front"])
+            if c is not None:
+                print(f"    [侧移重测] ✅ 看见积木 ({c[0]:.0f},{c[1]:.0f})")
+                return np.array(c, float)
+            time.sleep(1 / FPS)
+        print("    [侧移重测] 该方向仍被挡，换方向")
+    return None
+
+
 def pixel_servo(robot, dataset, station_proj, lo, hi, events, block_start):
     """精伺服（接近位高度）：可见时回归误差 ≤25px 收敛；不可见且回归判定在位 → 遮挡到达。
 
@@ -376,13 +423,14 @@ def pixel_servo(robot, dataset, station_proj, lo, hi, events, block_start):
     """
     ARRIVED_OCC_PX = 45.0
     lost = 0
+    saw = False          # 本轮伺服是否真正见过积木（遮挡到达=没见过）
     err_norm = float("nan")
     z0 = None            # 伺服起点指尖高度（防下探基准）
     hist = []
     best_err, best_it = float("inf"), 0   # 卡墙检测：残差持续无改善时快速失败
     for it in range(args.servo_iters):
         if events["exit_early"] or events["stop_recording"]:
-            return None
+            return None, saw
         t0 = time.perf_counter()
         obs = robot.get_observation()
         q = obs_state6(obs)
@@ -393,34 +441,35 @@ def pixel_servo(robot, dataset, station_proj, lo, hi, events, block_start):
             pred_err = float(np.linalg.norm(station_proj(q[:5]) - block_start))
             if pred_err <= ARRIVED_OCC_PX:
                 print(f"    [伺服 {it}] ✅ 遮挡到达（回归预测偏差 {pred_err:.0f}px ≤ {ARRIVED_OCC_PX:.0f}）")
-                return q
+                return q, saw
             lost += 1
             print(f"    [伺服 {it}] 积木丢失 {lost}/{SERVO_LOST_LIMIT}（回归预测偏差 {pred_err:.0f}px）")
             if lost >= SERVO_LOST_LIMIT:
-                return None
+                return None, saw
             time.sleep(0.1)
             continue
         lost = 0
+        saw = True
         disturb = float(np.linalg.norm(np.array(block) - block_start))
         if disturb > SERVO_DISTURB_PX:
             print(f"    [伺服 {it}] ❌ 积木被扰动（位移 {disturb:.0f}px > {SERVO_DISTURB_PX:.0f}）"
                   f"——夹爪碰到它了，弃集")
-            return None
+            return None, saw
         err = station_proj(q[:5]) - np.array(block)
         err_norm = float(np.linalg.norm(err))
         if err_norm <= SERVO_TOL_PX:
             print(f"    [伺服 {it}] ✅ 收敛 残差 {err_norm:.0f}px")
-            return q
+            return q, saw
         hist.append(err_norm)
         if len(hist) >= 4 and err_norm < SERVO_PLATEAU_PX \
                 and max(hist[-4:]) - min(hist[-4:]) < 2.0:
             print(f"    [伺服 {it}] ✅ 噪声底到达（残差 {err_norm:.0f}px，近4轮无改善）")
-            return q
+            return q, saw
         if err_norm < best_err - 3.0:
             best_err, best_it = err_norm, it
         elif it - best_it >= 6 and err_norm > SERVO_PLATEAU_PX:
             print(f"    [伺服 {it}] ❌ 卡墙：残差 {err_norm:.0f}px 已 {it - best_it} 轮无改善——弃集")
-            return None
+            return None, saw
         J = np.zeros((2, 5))
         for j in range(5):
             qp, qm = q[:5].copy(), q[:5].copy()
@@ -439,14 +488,14 @@ def pixel_servo(robot, dataset, station_proj, lo, hi, events, block_start):
             z_cmd = hc.fk_tip(q_cmd[:5])[2]
         if z0 - z_cmd > SERVO_DROP_ABORT_M:
             print(f"    [伺服 {it}] ❌ 指尖累计下探 {(z0 - z_cmd) * 100:.1f}cm——悬停塌陷，弃集")
-            return None
+            return None, saw
         sent = robot.send_action(as_action(q_cmd))
         record_frame(dataset, obs, np.array(list(sent.values())))
         print(f"    [伺服 {it}] 残差 {err_norm:5.0f}px → 步进 {np.round(dq, 1)}"
               f" 下探 {(z_cur - z_cmd) * 1000:.1f}mm")
         time.sleep(max(0.0, 0.1 - (time.perf_counter() - t0)))
     print(f"    [伺服] ❌ 未收敛（残差 {err_norm:.0f}px）")
-    return None
+    return None, saw
 
 
 def policy_phase(robot, dataset, policy_pkg, lo, hi, events):
@@ -646,8 +695,25 @@ def main():
                 smooth_move_recorded(robot, dataset, cur, lift_cur, lo, hi, duration_s=0.6)
                 smooth_move_recorded(robot, dataset, lift_cur, lift_tgt, lo, hi, duration_s=1.2)
                 smooth_move_recorded(robot, dataset, lift_tgt, tgt, lo, hi, duration_s=0.8)
-                q_end = pixel_servo(robot, dataset, station_proj, lo, hi, events,
-                                    np.array(block, float))
+                q_end, saw = pixel_servo(robot, dataset, station_proj, lo, hi, events,
+                                         np.array(block, float))
+                block_arr = np.array(block, float)
+                if q_end is not None and not saw:
+                    # 遮挡到达 = 臂悬在积木正上方挡住视线（回归说在位≠真在位，
+                    # 站位回归噪声 40px 级）。侧移让出视线重测，再伺服一轮。
+                    print("  [校准] 站上未见积木（遮挡到达）→ 侧移重测再伺服")
+                    nb = side_step_measure(robot, dataset, station_proj, lo, hi,
+                                           events, block_arr)
+                    if nb is None:
+                        print("  ❌ 侧移后仍看不见积木，弃集回起点")
+                        q_end = None
+                    else:
+                        if float(np.linalg.norm(nb - block_arr)) > 20.0:
+                            print(f"  [校准] ⚠️ 实测积木位与开局检测差 "
+                                  f"{float(np.linalg.norm(nb - block_arr)):.0f}px，以实测为准")
+                        block_arr = nb
+                        q_end, _ = pixel_servo(robot, dataset, station_proj, lo, hi,
+                                               events, block_arr)
                 if q_end is None:
                     print("  ❌ 伺服失败，弃集回起点")
                     dataset.clear_episode_buffer()
@@ -659,7 +725,7 @@ def main():
                 grasp_q[5] = GRIP_CMD
                 print("  ── 抓取机动（下压→漏斗闭合→提离验证）──")
                 grasped = grasp_manoeuvre(robot, dataset, q_end, grasp_q, lo, hi,
-                                          events, np.array(block, float), grasp_proj,
+                                          events, block_arr, grasp_proj,
                                           station_q=tgt, station_proj=station_proj)
                 if not grasped:
                     print("  ❌ 抓取机动失败，弃集回起点")
