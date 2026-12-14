@@ -43,7 +43,8 @@ SERVO_LOST_LIMIT = 5
 SERVO_MAX_STEP_DEG = 3.0
 # ── 防碰倒三保险（积木 4cm 立方，倒了检测/抓取全废）──
 RAISE_M = 0.04               # 粗移/回起点的过渡点比悬停位抬升量
-SERVO_MAX_DROP_M = 0.001     # 伺服单轮允许的最大下探（悬停高度应基本不变，超了缩步）
+SERVO_MAX_DROP_M = 0.003     # 伺服单轮允许的最大下探（缩步用；1mm 会把折叠姿态的
+                             # 纠偏步长掐死——像素纠偏在该姿态天然耦合垂直分量）
 SERVO_DROP_ABORT_M = 0.015   # 伺服累计下探超此值→弃集（悬停塌陷，继续会推积木）
 SERVO_DISTURB_PX = 15.0      # 伺服中积木位移超此值→已被夹爪碰到，立即弃集
 # ── 抓取机动（接触感知 + 漏斗闭合 + 提离验证）──
@@ -183,7 +184,7 @@ def lateral_nudge(robot, dataset, proj, lo, hi, events, block_start,
             qp[j] += 2.0
             qm[j] -= 2.0
             J[:, j] = (proj(qp) - proj(qm)) / 4.0
-        lam = (0.15 * err_norm) ** 2 + 1.0
+        lam = 2.0   # 常数阻尼（同 pixel_servo，旧式随误差放大阻尼是反向的）
         dq = np.clip(np.linalg.solve(J.T @ J + lam * np.eye(5), J.T @ (-err)),
                      -max_step, max_step)
         q_cmd = clamp6(np.concatenate([q[:5] + dq, [q[5]]]), lo, hi)
@@ -345,6 +346,7 @@ def pixel_servo(robot, dataset, hover_proj, lo, hi, events, block_start):
     err_norm = float("nan")
     z0 = None            # 伺服起点指尖高度（防下探基准）
     hist = []
+    best_err, best_it = float("inf"), 0   # 卡墙检测：残差持续无改善时快速失败
     for it in range(args.servo_iters):
         if events["exit_early"] or events["stop_recording"]:
             return None
@@ -381,13 +383,18 @@ def pixel_servo(robot, dataset, hover_proj, lo, hi, events, block_start):
                 and max(hist[-4:]) - min(hist[-4:]) < 2.0:
             print(f"    [伺服 {it}] ✅ 噪声底到达（残差 {err_norm:.0f}px，近4轮无改善）")
             return q
+        if err_norm < best_err - 3.0:
+            best_err, best_it = err_norm, it
+        elif it - best_it >= 6 and err_norm > SERVO_PLATEAU_PX:
+            print(f"    [伺服 {it}] ❌ 卡墙：残差 {err_norm:.0f}px 已 {it - best_it} 轮无改善——弃集")
+            return None
         J = np.zeros((2, 5))
         for j in range(5):
             qp, qm = q[:5].copy(), q[:5].copy()
             qp[j] += 2.0
             qm[j] -= 2.0
             J[:, j] = (hover_proj(qp) - hover_proj(qm)) / 4.0
-        lam = (0.15 * err_norm) ** 2 + 1.0
+        lam = 2.0   # 常数阻尼：旧式 (0.15·err)²+1 离得越远步子越小，完全反向
         dq = np.linalg.solve(J.T @ J + lam * np.eye(5), J.T @ (-err))
         dq = np.clip(dq, -SERVO_MAX_STEP_DEG, SERVO_MAX_STEP_DEG)
         q_cmd = clamp6(np.concatenate([q[:5] + dq, [q[5]]]), lo, hi)
@@ -402,7 +409,8 @@ def pixel_servo(robot, dataset, hover_proj, lo, hi, events, block_start):
             return None
         sent = robot.send_action(as_action(q_cmd))
         record_frame(dataset, obs, np.array(list(sent.values())))
-        print(f"    [伺服 {it}] 残差 {err_norm:5.0f}px → 步进 {np.round(dq, 1)}")
+        print(f"    [伺服 {it}] 残差 {err_norm:5.0f}px → 步进 {np.round(dq, 1)}"
+              f" 下探 {(z_cur - z_cmd) * 1000:.1f}mm")
         time.sleep(max(0.0, 0.1 - (time.perf_counter() - t0)))
     print(f"    [伺服] ❌ 未收敛（残差 {err_norm:.0f}px）")
     return None
