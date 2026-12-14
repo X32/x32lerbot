@@ -171,10 +171,18 @@ def feats5(J):
     return np.hstack(cols)
 
 def mine_pregrasp_table(out_path=PREGRASP_PATH, verbose=True):
-    """离线挖掘 (block_xy, 预抓取6关节) 表 + 悬停位关节→像素回归 + 关节限位。
+    """离线挖掘 (block_xy, 接近/悬停/抓取 6关节) 表 + 站位回归 + 关节限位。
 
-    悬停回归直接拟合 (hover_joints → block_xy)：演示闭爪瞬间指尖物理上在积木
-    正上方，此回归同时吸收 FK 与投影误差（FK 投影在高位外推偏 ~58px，弃用）。
+    三站挖掘（同一闭爪交叉点回扫）：
+      接近位 = 悬停窗前 30 帧 [j-45, j-15) 均值——比抓取位高 ~2cm、指尖在积木
+        顶高度、前摄通常可见积木。伺服站设在这里：横向修正在不接触高度完成，
+        深度处的回归噪声（40px≈2cm）不再等于物理碰撞。（悬停位实为抓取深度，
+        见 docs/混合架构方案 12-14 二版；(51,311) 蹭块事故直接推动此改动。）
+      悬停位 = 最后一段开爪(≥25)帧的前 15 帧均值（实为抓取深度，保留存档）。
+      抓取位 = 交叉点 ±2 帧均值——人类在该格抓成功的真实深度，供脚本下压。
+
+    接近窗无效（<10 帧或夹爪不开）时退回悬停位充当接近位（4/83 条）。
+    站位回归 (approach_joints → block_xy) 是伺服反馈；悬停回归保留兼容。
     """
     states = load_v3_states()
     cents = load_cents()
@@ -182,83 +190,81 @@ def mine_pregrasp_table(out_path=PREGRASP_PATH, verbose=True):
     if verbose:
         print(f"对应点: {len(Xj)} 个（{len(set(ep_ids))} 条）")
 
-    def hover_of(e, s):
-        """闭爪交叉点 → (悬停6关节, 抓取6关节)，或 None。
-
-        悬停位 = 交叉点回扫最后一段开爪(≥25)帧的前 15 帧均值（约0.5s，悬停段）。
-        抓取位 = 交叉点 ±2 帧均值——人类在这个格子**抓成功的真实深度**，
-        供脚本下压用（ACT 下压不足是已知弱项，脚本替它压到位）。
-        """
+    def poses_of(e, s):
+        """闭爪交叉点 → (接近6关节, 悬停6关节, 抓取6关节)，或 None。"""
         cross = np.nonzero((s[:-1, 5] >= GRIP_CROSS) & (s[1:, 5] < GRIP_CROSS))[0] + 1
         for i in cross:
             for j in range(min(i - 1, len(s) - 1), max(i - 1 - 60, -1), -1):
                 if s[j, 5] < GRIP_OPEN:
                     continue
-                return (s[max(j - 15, 0):j + 1].mean(0),
-                        s[max(i - 2, 0):i + 3].mean(0))
+                hover6 = s[max(j - 15, 0):j + 1].mean(0)
+                grasp6 = s[max(i - 2, 0):i + 3].mean(0)
+                w = s[max(j - 45, 0):max(j - 15, 1)]
+                if len(w) >= 10 and w[:, 5].mean() >= GRIP_OPEN:
+                    approach6 = w.mean(0)
+                else:
+                    approach6 = hover6     # 退回：悬停位兼作接近位
+                return (approach6, hover6, grasp6)
         return None
 
     rows, eps = [], []
     for e, s in sorted(states.items()):
         if e not in rest:
             continue
-        h = hover_of(e, s)
+        h = poses_of(e, s)
         if h is not None:
-            rows.append((rest[e], h[0], h[1]))
+            rows.append((rest[e], *h))
             eps.append(e)
     if not rows:
         raise RuntimeError("预抓取挖掘结果为空——检查数据与缓存")
 
     block_xy = np.array([r[0] for r in rows], np.float32)
-    joints = np.array([r[1] for r in rows], np.float32)
-    grasp_joints = np.array([r[2] for r in rows], np.float32)
+    joints = np.array([r[1] for r in rows], np.float32)      # 接近位（伺服站）
+    hover_joints = np.array([r[2] for r in rows], np.float32)
+    grasp_joints = np.array([r[3] for r in rows], np.float32)
 
-    # 悬停回归: hover 5关节 → block 像素（21 特征 + ridge），按条 5 折 CV
-    J5, Y = joints[:, :5].astype(float), block_xy.astype(float)
-    F = feats5(J5)
     eps_arr = np.array(eps)
     rng = np.random.default_rng(0)
     ueps = np.unique(eps_arr)
     folds = np.array([rng.integers(0, 5) for _ in ueps])
-    errs = []
-    for k in range(5):
-        te = ueps[folds == k]
-        if len(te) == 0:
-            continue
-        m = np.isin(eps_arr, te)
-        Wk = np.linalg.solve(F[~m].T @ F[~m] + 1e-6 * np.eye(F.shape[1]), F[~m].T @ Y[~m])
-        errs.append(np.linalg.norm(F[m] @ Wk - Y[m], axis=1))
-    errs = np.concatenate(errs)
-    Wh = np.linalg.solve(F.T @ F + 1e-6 * np.eye(F.shape[1]), F.T @ Y)
 
-    # 抓取位回归: grasp 5关节 → block 像素（抓取深度处的伺服反馈，同法同折）
-    # 悬停回归在深度处是外推（系统性偏差的来源），深度修正必须用深度处拟合的回归
-    Fg = feats5(grasp_joints[:, :5].astype(float))
-    errg = []
-    for k in range(5):
-        te = ueps[folds == k]
-        if len(te) == 0:
-            continue
-        m = np.isin(eps_arr, te)
-        Wg_k = np.linalg.solve(Fg[~m].T @ Fg[~m] + 1e-6 * np.eye(Fg.shape[1]),
-                               Fg[~m].T @ Y[~m])
-        errg.append(np.linalg.norm(Fg[m] @ Wg_k - Y[m], axis=1))
-    errg = np.concatenate(errg)
-    Wg = np.linalg.solve(Fg.T @ Fg + 1e-6 * np.eye(Fg.shape[1]), Fg.T @ Y)
+    def fit_and_cv(J5):
+        """5 关节二次特征回归 + 按条 5 折 CV → (W, cv_errs)。"""
+        F = feats5(J5)
+        errs = []
+        for k in range(5):
+            te = ueps[folds == k]
+            if len(te) == 0:
+                continue
+            m = np.isin(eps_arr, te)
+            Wk = np.linalg.solve(F[~m].T @ F[~m] + 1e-6 * np.eye(F.shape[1]),
+                                 F[~m].T @ Y[~m])
+            errs.append(np.linalg.norm(F[m] @ Wk - Y[m], axis=1))
+        W = np.linalg.solve(F.T @ F + 1e-6 * np.eye(F.shape[1]), F.T @ Y)
+        return W, np.concatenate(errs)
 
+    Y = block_xy.astype(float)
+    Wa, erra = fit_and_cv(joints[:, :5].astype(float))       # 站位回归（伺服用）
+    Wh, _ = fit_and_cv(hover_joints[:, :5].astype(float))    # 悬停回归（兼容保留）
+    Wg, errg = fit_and_cv(grasp_joints[:, :5].astype(float)) # 抓取回归（深度微调）
+
+    zd = np.array([fk_tip(a[:5])[2] - fk_tip(g[:5])[2]
+                   for a, g in zip(joints, grasp_joints)])
     allS = np.concatenate(list(states.values()))
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     np.savez_compressed(out_path, block_xy=block_xy, joints=joints,
-                        grasp_joints=grasp_joints,
-                        ep=np.array(eps), W_hover=Wh, W_grasp=Wg,
+                        hover_joints=hover_joints, grasp_joints=grasp_joints,
+                        ep=np.array(eps), W_approach=Wa, W_hover=Wh, W_grasp=Wg,
                         joint_lo=allS.min(0) - 5, joint_hi=allS.max(0) + 5,
                         offsets=FK_OFFSETS)
     if verbose:
         print(f"挖掘完成: {len(rows)} 行（{len(eps)}/{len(states)} 条）")
         print(f"  block_xy 覆盖: x[{block_xy[:,0].min():.0f},{block_xy[:,0].max():.0f}] "
               f"y[{block_xy[:,1].min():.0f},{block_xy[:,1].max():.0f}]")
-        print(f"  悬停回归 CV（关节→积木像素）: 中位 {np.median(errs):.0f}px  P90 {np.percentile(errs,90):.0f}px")
-        print(f"  抓取回归 CV（深度处伺服用）: 中位 {np.median(errg):.0f}px  P90 {np.percentile(errg,90):.0f}px")
+        print(f"  接近→抓取 FK 下压: 中位 {-np.median(zd)*100:.1f}cm "
+              f"P10 {-np.percentile(zd,10)*100:.1f}  P90 {-np.percentile(zd,90)*100:.1f}")
+        print(f"  接近回归 CV（伺服站反馈）: 中位 {np.median(erra):.0f}px  P90 {np.percentile(erra,90):.0f}px")
+        print(f"  抓取回归 CV（深度处微调）: 中位 {np.median(errg):.0f}px  P90 {np.percentile(errg,90):.0f}px")
         print(f"  关节限位 lo={ (allS.min(0)-5).round(0) }  hi={ (allS.max(0)+5).round(0) }")
         print(f"  已存 {out_path}")
     return out_path
@@ -271,11 +277,21 @@ def load_pregrasp_table(path=PREGRASP_PATH):
     return {k: z[k] for k in z.files}
 
 def make_hover_proj(table):
-    """悬停回归投影：5 关节 → 预计积木位置像素（悬停高度伺服反馈用）。"""
+    """悬停回归投影：5 关节 → 预计积木位置像素（兼容保留；伺服站已上移接近位）。"""
     W = table["W_hover"]
     def hover_proj(q5):
         return (feats5(np.atleast_2d(np.asarray(q5, float))) @ W).ravel()
     return hover_proj
+
+def make_approach_proj(table):
+    """接近位回归投影：5 关节 → 预计积木位置像素（伺服站高度处的反馈）。
+
+    站位回归在接近位高度拟合，伺服站设在该高度 → 分布内使用，无跨高度外推。
+    """
+    W = table["W_approach"]
+    def approach_proj(q5):
+        return (feats5(np.atleast_2d(np.asarray(q5, float))) @ W).ravel()
+    return approach_proj
 
 def make_grasp_proj(table):
     """抓取位回归投影：抓取深度处的横向伺服反馈（悬停回归在深度处是外推，勿用）。"""
@@ -284,15 +300,24 @@ def make_grasp_proj(table):
         return (feats5(np.atleast_2d(np.asarray(q5, float))) @ W).ravel()
     return grasp_proj
 
-def nearest_pregrasp(block_xy, table, k=1, grip_open=35.0):
-    """最近邻演示 → (悬停6关节, 抓取6关节)。
+def nearest_pregrasp(block_xy, table, k=1, grip_open=35.0, proj=None):
+    """选演示行 → (接近位6关节【伺服站】, 抓取位6关节)。
 
-    k=1：FK 非线性，混合关节会漂。抓取位=该演示闭爪交叉位（真实抓取深度），
-    夹爪通道覆写为开爪 grip_open（下压时保持开爪，闭合交给 ACT）。
+    选行策略（k=1 且给 proj）：块距 8 近邻候选内，选**站位回归预测像素离查询
+    最近的行**——粗移落点误差由站位预测直接给出，比块距最近更准（(457,269)
+    块距最近行 pred 202px，pred-min 行仅 48px）。k>1 保持块距反比加权混合。
+    抓取位=该演示闭爪交叉位（真实抓取深度），夹爪通道覆写为开爪 grip_open。
     """
     d = np.linalg.norm(table["block_xy"] - np.asarray(block_xy, float), axis=1)
     k = min(k, len(d))
-    idx = np.argsort(d)[:k]
+    if k == 1 and proj is not None:
+        cand = np.argsort(d)[:8]
+        preds = {int(i): float(np.linalg.norm(proj(table["joints"][i][:5].astype(float))
+                                                 - np.asarray(block_xy, float)))
+                 for i in cand}
+        idx = [min(preds, key=preds.get)]
+    else:
+        idx = list(np.argsort(d)[:k])
     if k == 1:
         q = table["joints"][idx[0]].astype(float)
         qg = table["grasp_joints"][idx[0]].astype(float)

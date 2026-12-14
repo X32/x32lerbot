@@ -3,7 +3,7 @@
 
 架构（每集）:
   ① 绿块检测（前摄 HSV）
-  ② 开爪 → 原地抬升 → 高位平移 → 垂降悬停位（30Hz 插值，录制）
+  ② 开爪 → 原地抬升 → 高位平移 → 垂降接近位（30Hz 插值，录制）
   ③ 精伺服：像素级横向闭环（悬停回归 + 阻尼最小二乘，≤3°/轮 @10Hz，下探护栏+扰动熔断，录制）
   ③b 抓取机动：开爪下压（接触感知=电机滞后）→ 漏斗闭合（边降边合爪）→
       提离验证（空抓自动恢复 ≤2 次），录制
@@ -334,12 +334,13 @@ def block_in_box_done(obs):
             and obs["gripper.pos"] > GRIP_DONE_OPEN)
 
 
-def pixel_servo(robot, dataset, hover_proj, lo, hi, events, block_start):
-    """精伺服：可见时回归误差 ≤15px 收敛；不可见且回归判定在位 → 遮挡到达。
+def pixel_servo(robot, dataset, station_proj, lo, hi, events, block_start):
+    """精伺服（接近位高度）：可见时回归误差 ≤25px 收敛；不可见且回归判定在位 → 遮挡到达。
 
-    悬停遮挡是物理常态（演示数据 6/10 悬停帧前摄丢块）——夹爪正上方挡住积木
-    恰恰说明到位了。判定：丢失时用悬停回归反推当前臂对应的积木位，离开局
-    实测位置 ≤ ARRIVED_OCC_PX 即认为在位，交 ACT 终段接近。
+    伺服站设在接近位（指尖在积木顶高度、深度上方 ~2cm）：横向修正在不接触
+    高度完成——深度处的回归噪声（40px≈2cm）在悬停深度=物理碰撞（(51,311)
+    蹭块事故），在接近位只是视觉误差。遮挡到达判定保留（丢失时用站位回归
+    反推当前臂对应的积木位，离开局实测位置 ≤ ARRIVED_OCC_PX 即认为在位）。
     """
     ARRIVED_OCC_PX = 45.0
     lost = 0
@@ -357,7 +358,7 @@ def pixel_servo(robot, dataset, hover_proj, lo, hi, events, block_start):
             z0 = hc.fk_tip(q[:5])[2]
         block = detect_block(obs)
         if block is None:
-            pred_err = float(np.linalg.norm(hover_proj(q[:5]) - block_start))
+            pred_err = float(np.linalg.norm(station_proj(q[:5]) - block_start))
             if pred_err <= ARRIVED_OCC_PX:
                 print(f"    [伺服 {it}] ✅ 遮挡到达（回归预测偏差 {pred_err:.0f}px ≤ {ARRIVED_OCC_PX:.0f}）")
                 return q
@@ -373,7 +374,7 @@ def pixel_servo(robot, dataset, hover_proj, lo, hi, events, block_start):
             print(f"    [伺服 {it}] ❌ 积木被扰动（位移 {disturb:.0f}px > {SERVO_DISTURB_PX:.0f}）"
                   f"——夹爪碰到它了，弃集")
             return None
-        err = hover_proj(q[:5]) - np.array(block)
+        err = station_proj(q[:5]) - np.array(block)
         err_norm = float(np.linalg.norm(err))
         if err_norm <= SERVO_TOL_PX:
             print(f"    [伺服 {it}] ✅ 收敛 残差 {err_norm:.0f}px")
@@ -393,7 +394,7 @@ def pixel_servo(robot, dataset, hover_proj, lo, hi, events, block_start):
             qp, qm = q[:5].copy(), q[:5].copy()
             qp[j] += 2.0
             qm[j] -= 2.0
-            J[:, j] = (hover_proj(qp) - hover_proj(qm)) / 4.0
+            J[:, j] = (station_proj(qp) - station_proj(qm)) / 4.0
         lam = 2.0   # 常数阻尼：旧式 (0.15·err)²+1 离得越远步子越小，完全反向
         dq = np.linalg.solve(J.T @ J + lam * np.eye(5), J.T @ (-err))
         dq = np.clip(dq, -SERVO_MAX_STEP_DEG, SERVO_MAX_STEP_DEG)
@@ -519,7 +520,7 @@ def main():
         return
 
     table = hc.load_pregrasp_table()
-    hover_proj = hc.make_hover_proj(table)
+    station_proj = hc.make_approach_proj(table)   # 伺服站（接近位高度）反馈
     grasp_proj = hc.make_grasp_proj(table)
     lo, hi = table["joint_lo"], table["joint_hi"]
 
@@ -536,9 +537,9 @@ def main():
                 if c is None:
                     print(f"  [{i}] 未检出绿块 (n_px={n})")
                     continue
-                tgt = hc.nearest_pregrasp(c, table, k=args.k)[0]
-                p = hover_proj(tgt[:5])
-                print(f"  [{i}] 积木 ({c[0]:.0f},{c[1]:.0f}) → 目标关节 {np.round(tgt, 1)} "
+                tgt = hc.nearest_pregrasp(c, table, k=args.k, proj=station_proj)[0]
+                p = station_proj(tgt[:5])
+                print(f"  [{i}] 积木 ({c[0]:.0f},{c[1]:.0f}) → 站位关节 {np.round(tgt, 1)} "
                       f"回归预计积木位 ({p[0]:.0f},{p[1]:.0f}) 偏差 {np.linalg.norm(p - np.array(c)):.0f}px")
         finally:
             cam.disconnect()
@@ -591,8 +592,8 @@ def main():
                         time.sleep(0.1)
                     continue
 
-                tgt, tgt_grasp = hc.nearest_pregrasp(block, table, k=args.k)
-                print(f"  积木 ({block[0]:.0f},{block[1]:.0f}) → 预抓取 {np.round(tgt, 1)}")
+                tgt, tgt_grasp = hc.nearest_pregrasp(block, table, k=args.k, proj=station_proj)
+                print(f"  积木 ({block[0]:.0f},{block[1]:.0f}) → 站位(接近位) {np.round(tgt, 1)}")
                 print("  ⚠️ 臂开始运动，手移开！")
                 # ① 先开夹爪再动臂（张开着走，到位即可抓）
                 cur = obs_state6(robot.get_observation())
@@ -603,16 +604,17 @@ def main():
                     if cur[5] >= 30.0:
                         break
                 print(f"  夹爪已张开（grip={cur[5]:.0f}）")
-                # ② 原地抬升 → 高位平移 → 垂降悬停（任何环节不低空横穿积木柱）
+                # ② 原地抬升 → 高位平移 → 垂降接近位（任何环节不低空横穿积木柱；
+                #    伺服站设在接近位=指尖在积木顶高度，横向修正在不接触区完成）
                 lift_cur = np.concatenate([hc.raised_hover_variant(cur[:5], lo, hi, RAISE_M),
                                            [35.0]])
                 lift_tgt = np.concatenate([hc.raised_hover_variant(tgt[:5], lo, hi, RAISE_M),
                                            [35.0]])
-                print(f"  安全路径: 原地抬升 → 高位平移 → 垂降悬停 {np.round(lift_tgt, 1)}")
+                print(f"  安全路径: 原地抬升 → 高位平移 → 垂降接近位 {np.round(lift_tgt, 1)}")
                 smooth_move_recorded(robot, dataset, cur, lift_cur, lo, hi, duration_s=0.6)
                 smooth_move_recorded(robot, dataset, lift_cur, lift_tgt, lo, hi, duration_s=1.2)
                 smooth_move_recorded(robot, dataset, lift_tgt, tgt, lo, hi, duration_s=0.8)
-                q_end = pixel_servo(robot, dataset, hover_proj, lo, hi, events,
+                q_end = pixel_servo(robot, dataset, station_proj, lo, hi, events,
                                     np.array(block, float))
                 if q_end is None:
                     print("  ❌ 伺服失败，弃集回起点")
