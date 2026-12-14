@@ -5,8 +5,8 @@
   ① 绿块检测（前摄 HSV）
   ② 开爪 → 原地抬升 → 高位平移 → 垂降悬停位（30Hz 插值，录制）
   ③ 精伺服：像素级横向闭环（悬停回归 + 阻尼最小二乘，≤3°/轮 @10Hz，下探护栏+扰动熔断，录制）
-  ③b 脚本下压：至演示抓取位 --desc-frac 深度（途中逐帧盯积木，录制）
-  ③c 深度微调：抓取位回归横向闭环（≤1.5°/轮，遮挡在位即接受，录制）
+  ③b 抓取机动：开爪下压（接触感知=电机滞后）→ 漏斗闭合（边降边合爪）→
+      提离验证（空抓自动恢复 ≤2 次），录制
   ④ ACT 接管：闭合+搬运+入盒（policy.reset() 后 30Hz select_action ≤40s，逐拍限位，录制）
   ⑤ 自动判卷：入盒才存盘（v4 只收成功演示），三段式回起点 → 下一集
 键盘: → 提前结束存集 | ← 作废本集 | Esc 收工（与 lerobot-record 一致）
@@ -46,6 +46,11 @@ RAISE_M = 0.04               # 粗移/回起点的过渡点比悬停位抬升量
 SERVO_MAX_DROP_M = 0.001     # 伺服单轮允许的最大下探（悬停高度应基本不变，超了缩步）
 SERVO_DROP_ABORT_M = 0.015   # 伺服累计下探超此值→弃集（悬停塌陷，继续会推积木）
 SERVO_DISTURB_PX = 15.0      # 伺服中积木位移超此值→已被夹爪碰到，立即弃集
+# ── 抓取机动（接触感知 + 漏斗闭合 + 提离验证）──
+CONTACT_LAG_DEG = 5.0        # 下发-实测关节差超此值连续2帧=被挡住（无需力传感器）
+GRIP_CMD = 8.0               # 漏斗闭合目标：空爪闭到 8；夹住积木会被卡在 6-22（演示稳态）
+PRESS_S = 2.4                # 开爪下压+漏斗闭合总时长
+CLOSE_FROM = 0.6             # 行程 60% 处开始合爪（人类同款：边降边合，指尖兜住积木）
 POLICY_TIME_S = 40.0
 FPS = 30
 GRIP_DONE_OPEN = 30.0               # 夹爪 >30 视为张开（入盒完成判据之一）
@@ -56,8 +61,6 @@ ap.add_argument("--dry-run", action="store_true", help="只连相机验证检测
 ap.add_argument("--mine-only", action="store_true", help="离线挖掘预抓取表后退出")
 ap.add_argument("--k", type=int, default=1, help="预抓取 k 近邻数（默认1，混合关节会因FK非线性漂移）")
 ap.add_argument("--servo-iters", type=int, default=30)
-ap.add_argument("--desc-frac", type=float, default=0.95,
-                help="脚本下压深度 = 演示抓取位的比例（ACT 只剩闭合+搬运+入盒）")
 ap.add_argument("--repo", default=DATASET_REPO)
 ap.add_argument("--root", default=DATASET_ROOT)
 args = ap.parse_args()
@@ -129,26 +132,194 @@ def safe_return(robot, cur_q6, start_q6, lo, hi):
     smooth_move(robot, lift_start, start_q6, lo, hi, duration_s=0.8)
 
 
-def press_down_recorded(robot, dataset, start_q6, tgt_q6, lo, hi, block_start,
-                        duration_s=1.8):
-    """脚本下压（录制）：每帧盯积木，可见且位移>15px = 指尖碰到它 → 立即停（返回 None）。"""
-    n = int(duration_s * FPS)
-    start_q6 = np.asarray(start_q6, float)
-    tgt_q6 = np.asarray(tgt_q6, float)
-    last_q = start_q6
-    for i in range(1, n + 1):
+def contact_lag(sent, obs_q):
+    """下发 vs 实测的前 5 关节最大滞后（度）——被积木挡住时舵机跟不上指令。"""
+    return float(np.max(np.abs(np.asarray(list(sent.values())[:5], float) - obs_q[:5])))
+
+
+def lateral_nudge(robot, dataset, proj, lo, hi, events, block_start,
+                  iters=10, max_step=1.2, tol=20.0):
+    """抓取深度的横向微调（抓取位回归闭环）。返回 (q6|None, block_start)。
+
+    步幅≤1.2°/轮、接触滞后即停、单轮下探>0.5mm 缩步、累计>0.8cm 弃、
+    积木位移>15px 弃；可见时刷新积木位（供接触后使用）。
+    """
+    block_start = np.array(block_start, float)
+    lost, z0, hist = 0, None, []
+    err_norm = float("nan")
+    for it in range(iters):
+        if events["exit_early"] or events["stop_recording"]:
+            return None, block_start
         t0 = time.perf_counter()
-        q = clamp6(start_q6 + (tgt_q6 - start_q6) * i / n, lo, hi)
-        sent = robot.send_action(as_action(q))
+        obs = robot.get_observation()
+        q = obs_state6(obs)
+        if z0 is None:
+            z0 = hc.fk_tip(q[:5])[2]
+        c, _ = hc.green_centroid_rgb(obs["front"])
+        if c is None:
+            lost += 1
+            if lost >= 3:
+                print(f"    [微调] ❌ 连续遮挡")
+                return None, block_start
+            time.sleep(0.15)
+            continue
+        lost = 0
+        if np.linalg.norm(np.array(c) - block_start) > SERVO_DISTURB_PX:
+            print(f"    [微调 {it}] ❌ 积木位移 >{SERVO_DISTURB_PX:.0f}px，弃集")
+            return None, block_start
+        block_start = np.array(c, float)
+        err = proj(q[:5]) - block_start
+        err_norm = float(np.linalg.norm(err))
+        if err_norm <= tol:
+            print(f"    [微调 {it}] ✅ 残差 {err_norm:.0f}px")
+            return q, block_start
+        hist.append(err_norm)
+        if len(hist) >= 4 and err_norm < 30 and max(hist[-4:]) - min(hist[-4:]) < 2.0:
+            print(f"    [微调 {it}] ✅ 噪声底（残差 {err_norm:.0f}px）")
+            return q, block_start
+        J = np.zeros((2, 5))
+        for j in range(5):
+            qp, qm = q[:5].copy(), q[:5].copy()
+            qp[j] += 2.0
+            qm[j] -= 2.0
+            J[:, j] = (proj(qp) - proj(qm)) / 4.0
+        lam = (0.15 * err_norm) ** 2 + 1.0
+        dq = np.clip(np.linalg.solve(J.T @ J + lam * np.eye(5), J.T @ (-err)),
+                     -max_step, max_step)
+        q_cmd = clamp6(np.concatenate([q[:5] + dq, [q[5]]]), lo, hi)
+        z_cur, z_cmd = hc.fk_tip(q[:5])[2], hc.fk_tip(q_cmd[:5])[2]
+        if z_cur - z_cmd > 0.0005:                    # 单轮下探超 0.5mm 缩步
+            dq *= 0.0005 / (z_cur - z_cmd)
+            q_cmd = clamp6(np.concatenate([q[:5] + dq, [q[5]]]), lo, hi)
+        if z0 - hc.fk_tip(q_cmd[:5])[2] > 0.008:      # 累计下探 >0.8cm 弃
+            print(f"    [微调 {it}] ❌ 累计下探超限")
+            return None, block_start
+        sent = robot.send_action(as_action(q_cmd))
+        obs2 = robot.get_observation()
+        record_frame(dataset, obs2, np.array(list(sent.values())))
+        if contact_lag(sent, obs_state6(obs2)) > CONTACT_LAG_DEG:
+            print(f"    [微调 {it}] ⚡ 接触（滞后 >{CONTACT_LAG_DEG:.0f}°），停")
+            return None, block_start
+        time.sleep(max(0.0, 1 / FPS - (time.perf_counter() - t0)))
+    print(f"    [微调] ❌ 未收敛（残差 {err_norm:.0f}px）")
+    return None, block_start
+
+
+def grasp_manoeuvre(robot, dataset, q_end, grasp_q, lo, hi, events, block_start, proj):
+    """抓取机动：开爪下压（接触感知）→ 漏斗闭合 → 提离验证。成功返回 True。
+
+    - 漏斗闭合 = 下压最后 40% 行程边降边合爪（人类同款），指尖把积木兜进掌心
+    - 接触（前段）→ 回撤 35% → 重测积木 → 横向微调 → 续压（预算 1 次/轮）
+    - 空抓（提离后积木还在原地）→ 重开爪 → 重测 → 微调 → 重来（共 ≤3 轮）
+    """
+    block_start = np.array(block_start, float)
+    tgt5 = np.asarray(grasp_q[:5], float)
+
+    def step_record(q_cmd):
+        sent = robot.send_action(as_action(q_cmd))
         obs = robot.get_observation()
         record_frame(dataset, obs, np.array(list(sent.values())))
+        return obs, obs_state6(obs), sent
+
+    def tripwire(obs):
         c, _ = hc.green_centroid_rgb(obs["front"])
-        if c is not None and np.linalg.norm(np.array(c) - block_start) > SERVO_DISTURB_PX:
-            print(f"    [下压 {i}/{n}] ❌ 积木位移 >{SERVO_DISTURB_PX:.0f}px——指尖碰到它，停止下压")
-            return None
-        last_q = q
-        time.sleep(max(0.0, 1 / FPS - (time.perf_counter() - t0)))
-    return last_q
+        return (c is not None
+                and np.linalg.norm(np.array(c) - block_start) > SERVO_DISTURB_PX)
+
+    def remeasure(seconds=0.8):
+        for _ in range(int(seconds * FPS)):
+            obs = robot.get_observation()
+            c, _ = hc.green_centroid_rgb(obs["front"])
+            if c is not None:
+                return np.array(c, float)
+            time.sleep(1 / FPS)
+        return None
+
+    def funnel_descend(budget):
+        """开爪下压+漏斗闭合。前段带接触感知与恢复。False = 应弃集。"""
+        nonlocal block_start
+        contacts = 0
+        while True:
+            cur = obs_state6(robot.get_observation())
+            n = max(int(PRESS_S * FPS), 1)
+            streak = 0
+            hit = False
+            for i in range(1, n + 1):
+                if events["exit_early"] or events["stop_recording"]:
+                    return False
+                t0 = time.perf_counter()
+                t = i / n
+                q5 = cur[:5] + (tgt5 - cur[:5]) * t
+                grip = (35.0 if t < CLOSE_FROM else
+                        35.0 + (GRIP_CMD - 35.0) * (t - CLOSE_FROM) / (1 - CLOSE_FROM))
+                q = clamp6(np.concatenate([q5, [grip]]), lo, hi)
+                obs, oq, sent = step_record(q)
+                if tripwire(obs):
+                    print(f"    [下压] ❌ 积木位移 >{SERVO_DISTURB_PX:.0f}px，弃集")
+                    return False
+                if t < CLOSE_FROM:
+                    streak = streak + 1 if contact_lag(sent, oq) > CONTACT_LAG_DEG else 0
+                    if streak >= 2:
+                        hit = True
+                        break
+                time.sleep(max(0.0, 1 / FPS - (time.perf_counter() - t0)))
+            if not hit:
+                return True
+            contacts += 1
+            if contacts > budget:
+                print(f"    [下压] ❌ 接触 {contacts} 次未缓解，弃集")
+                return False
+            print(f"    [下压] ⚡ 接触（滞后 >{CONTACT_LAG_DEG:.0f}°）→ 回撤重测")
+            oq = obs_state6(robot.get_observation())
+            back = clamp6(oq + (cur - oq) * 0.35, lo, hi)
+            smooth_move_recorded(robot, dataset, oq, back, lo, hi, duration_s=0.5)
+            time.sleep(0.3)
+            nb = remeasure()
+            if nb is None:
+                print("    [下压] ❌ 回撤后看不见积木，弃集")
+                return False
+            block_start = nb
+            qn, block_start = lateral_nudge(robot, dataset, proj, lo, hi, events,
+                                            block_start)
+            if qn is None:
+                return False
+
+    for attempt in range(3):
+        if attempt > 0:
+            print(f"    [空抓恢复 {attempt}/2] 重开爪 → 重测 → 微调 → 重来")
+            cur = obs_state6(robot.get_observation())
+            ro = clamp6(np.concatenate([cur[:5], [35.0]]), lo, hi)
+            smooth_move_recorded(robot, dataset, cur, ro, lo, hi, duration_s=0.5)
+            time.sleep(0.3)
+            nb = remeasure(1.2)
+            if nb is None:
+                print("    [空抓恢复] ❌ 看不见积木，弃集")
+                return False
+            block_start = nb
+            qn, block_start = lateral_nudge(robot, dataset, proj, lo, hi, events,
+                                            block_start)
+            if qn is None:
+                return False
+        if not funnel_descend(budget=1):
+            return False
+        # 提离验证：升 2.5cm，看积木是否还在原地（原地=空抓）
+        cur = obs_state6(robot.get_observation())
+        lift_q = np.concatenate([hc.raised_hover_variant(cur[:5], lo, hi, 0.025),
+                                 [GRIP_CMD]])
+        smooth_move_recorded(robot, dataset, cur, lift_q, lo, hi, duration_s=0.7)
+        miss = False
+        for _ in range(int(0.6 * FPS)):
+            obs = robot.get_observation()
+            c, _ = hc.green_centroid_rgb(obs["front"])
+            if c is not None and np.linalg.norm(np.array(c) - block_start) <= SERVO_DISTURB_PX:
+                miss = True
+                break
+            time.sleep(1 / FPS)
+        if not miss:
+            print("    [验证] ✅ 积木已离位（提离成功）")
+            return True
+        print("    [验证] ❌ 积木还在原地 = 空抓")
+    return False
 
 
 def detect_block(obs):
@@ -160,75 +331,6 @@ def block_in_box_done(obs):
     c, _ = hc.green_centroid_rgb(obs["front"])
     return (c is not None and BOX[0] < c[0] < BOX[2] and BOX[1] < c[1] < BOX[3]
             and obs["gripper.pos"] > GRIP_DONE_OPEN)
-
-
-def depth_servo(robot, dataset, grasp_proj, lo, hi, events, block_start):
-    """抓取深度横向微调：用抓取位回归（非悬停回归——深度处它是外推）闭环。
-
-    ≤1.5°/轮 @10Hz、单轮下探 >0.5mm 缩步、累计 >0.8cm 弃集、积木位移 >15px 弃集。
-    遮挡（夹爪挡块）时若回归预测仍在位（≤30px）视为已套住，接受。
-    """
-    MAXIT, MAX_STEP, TOL, PLATEAU = 12, 1.5, SERVO_TOL_PX, SERVO_PLATEAU_PX
-    lost, z0, hist = 0, None, []
-    err_norm = float("nan")
-    for it in range(MAXIT):
-        if events["exit_early"] or events["stop_recording"]:
-            return None
-        t0 = time.perf_counter()
-        obs = robot.get_observation()
-        q = obs_state6(obs)
-        if z0 is None:
-            z0 = hc.fk_tip(q[:5])[2]
-        block = detect_block(obs)
-        if block is None:
-            pred_err = float(np.linalg.norm(grasp_proj(q[:5]) - block_start))
-            if pred_err <= 30.0:
-                print(f"    [微调 {it}] 遮挡但在位（预测偏差 {pred_err:.0f}px）→ 接受")
-                return q
-            lost += 1
-            print(f"    [微调 {it}] 丢失 {lost}/3（预测偏差 {pred_err:.0f}px）")
-            if lost >= 3:
-                return None
-            time.sleep(0.1)
-            continue
-        lost = 0
-        disturb = float(np.linalg.norm(np.array(block) - block_start))
-        if disturb > SERVO_DISTURB_PX:
-            print(f"    [微调 {it}] ❌ 积木位移 {disturb:.0f}px——碰到它了，弃集")
-            return None
-        err = grasp_proj(q[:5]) - np.array(block)
-        err_norm = float(np.linalg.norm(err))
-        if err_norm <= TOL:
-            print(f"    [微调 {it}] ✅ 收敛 残差 {err_norm:.0f}px")
-            return q
-        hist.append(err_norm)
-        if len(hist) >= 4 and err_norm < PLATEAU and max(hist[-4:]) - min(hist[-4:]) < 2.0:
-            print(f"    [微调 {it}] ✅ 噪声底到达（残差 {err_norm:.0f}px）")
-            return q
-        J = np.zeros((2, 5))
-        for j in range(5):
-            qp, qm = q[:5].copy(), q[:5].copy()
-            qp[j] += 2.0
-            qm[j] -= 2.0
-            J[:, j] = (grasp_proj(qp) - grasp_proj(qm)) / 4.0
-        lam = (0.15 * err_norm) ** 2 + 1.0
-        dq = np.linalg.solve(J.T @ J + lam * np.eye(5), J.T @ (-err))
-        dq = np.clip(dq, -MAX_STEP, MAX_STEP)
-        q_cmd = clamp6(np.concatenate([q[:5] + dq, [q[5]]]), lo, hi)
-        z_cur, z_cmd = hc.fk_tip(q[:5])[2], hc.fk_tip(q_cmd[:5])[2]
-        if z_cur - z_cmd > 0.0005:
-            dq *= 0.0005 / (z_cur - z_cmd)
-            q_cmd = clamp6(np.concatenate([q[:5] + dq, [q[5]]]), lo, hi)
-            z_cmd = hc.fk_tip(q_cmd[:5])[2]
-        if z0 - z_cmd > 0.008:
-            print(f"    [微调 {it}] ❌ 累计下探 {(z0 - z_cmd) * 100:.1f}cm 超限，弃集")
-            return None
-        sent = robot.send_action(as_action(q_cmd))
-        record_frame(dataset, obs, np.array(list(sent.values())))
-        print(f"    [微调 {it}] 残差 {err_norm:5.0f}px → 步进 {np.round(dq, 1)}")
-        time.sleep(max(0.0, 0.1 - (time.perf_counter() - t0)))
-    print(f"    [微调] ❌ 未收敛（残差 {err_norm:.0f}px）")
-    return None
 
 
 def pixel_servo(robot, dataset, hover_proj, lo, hi, events, block_start):
@@ -509,30 +611,20 @@ def main():
                     dataset.clear_episode_buffer()
                     safe_return(robot, obs_state6(robot.get_observation()), start_q6, lo, hi)
                     continue
-                # ③ 脚本下压到演示抓取深度的 desc_frac（横向伺服修正一阶迁移到抓取位）
+                # ③ 抓取机动：开爪下压(接触感知)→漏斗闭合→提离验证；空抓自动恢复
                 grasp_q = tgt_grasp.copy()
-                grasp_q[:5] += q_end[:5] - tgt[:5]
-                grasp_q[5] = q_end[5]
-                desc_q = clamp6(q_end + (grasp_q - q_end) * args.desc_frac, lo, hi)
-                print(f"  ── 脚本下压至抓取深度 {args.desc_frac:.0%}（ACT 只剩闭合+搬运+入盒）──")
-                pd_q = press_down_recorded(robot, dataset, q_end, desc_q, lo, hi,
-                                           np.array(block, float))
-                if pd_q is None:
-                    print("  ❌ 下压途中碰到积木，弃集回起点")
+                grasp_q[:5] += q_end[:5] - tgt[:5]   # 伺服横向修正一阶迁移到抓取位
+                grasp_q[5] = GRIP_CMD
+                print("  ── 抓取机动（下压→漏斗闭合→提离验证）──")
+                grasped = grasp_manoeuvre(robot, dataset, q_end, grasp_q, lo, hi,
+                                          events, np.array(block, float), grasp_proj)
+                if not grasped:
+                    print("  ❌ 抓取机动失败，弃集回起点")
                     dataset.clear_episode_buffer()
                     failed += 1
                     safe_return(robot, obs_state6(robot.get_observation()), start_q6, lo, hi)
                     continue
-                # ④ 抓取深度横向微调（深度处系统性偏差在这里修，闭合交给 ACT）
-                q_grasp = depth_servo(robot, dataset, grasp_proj, lo, hi, events,
-                                      np.array(block, float))
-                if q_grasp is None:
-                    print("  ❌ 深度微调失败，弃集回起点")
-                    dataset.clear_episode_buffer()
-                    failed += 1
-                    safe_return(robot, obs_state6(robot.get_observation()), start_q6, lo, hi)
-                    continue
-                print("  ── ACT 接管（闭合+搬运+入盒）──")
+                print("  ── ACT 接管（搬运+入盒，积木已在爪中）──")
                 policy_phase(robot, dataset, policy_pkg, lo, hi, events)
                 if events["rerecord_episode"]:
                     events["rerecord_episode"] = False
@@ -566,8 +658,6 @@ def main():
             # 只兜"判卷已通过但 save 未落地"的崩溃窗口；未判卷的在途帧按质量闸丢弃
             with contextlib.suppress(Exception):
                 dataset.save_episode()
-        else:
-            print("  [收尾] 在途帧未经判卷，按 v4 质量闸丢弃（只存成功演示）")
         with contextlib.suppress(Exception):
             dataset.finalize()
         with contextlib.suppress(Exception):
