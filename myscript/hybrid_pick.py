@@ -3,8 +3,8 @@
 
 架构（每集）:
   ① 绿块检测（前摄 HSV）
-  ② 粗移动：当前位 → 挖掘的预抓取位（30Hz 插值，录制）
-  ③ 精伺服：像素级闭环（FK 投影 + 阻尼最小二乘，≤3°/轮 @10Hz，录制）
+  ② 粗移动：当前位 → 抬升过渡点(+4cm) → 垂降悬停位（30Hz 插值，录制）
+  ③ 精伺服：像素级闭环（悬停回归 + 阻尼最小二乘，≤3°/轮 @10Hz，下探护栏+扰动熔断，录制）
   ④ ACT 接管：policy.reset() 后 30Hz select_action 循环（≤40s，逐拍限位，录制）
   ⑤ 存集 → 回起点 → 下一集
 键盘: → 提前结束存集 | ← 作废本集 | Esc 收工（与 lerobot-record 一致）
@@ -39,6 +39,11 @@ SERVO_TOL_PX = 25.0              # 悬停回归噪声底 ~20px（CV中位），1
 SERVO_PLATEAU_PX = 40.0          # 残差低于此且连续3轮无改善(≥2px) = 到噪声底，接受
 SERVO_LOST_LIMIT = 5
 SERVO_MAX_STEP_DEG = 3.0
+# ── 防碰倒三保险（积木 4cm 立方，倒了检测/抓取全废）──
+RAISE_M = 0.04               # 粗移/回起点的过渡点比悬停位抬升量
+SERVO_MAX_DROP_M = 0.001     # 伺服单轮允许的最大下探（悬停高度应基本不变，超了缩步）
+SERVO_DROP_ABORT_M = 0.015   # 伺服累计下探超此值→弃集（悬停塌陷，继续会推积木）
+SERVO_DISTURB_PX = 15.0      # 伺服中积木位移超此值→已被夹爪碰到，立即弃集
 POLICY_TIME_S = 40.0
 FPS = 30
 GRIP_DONE_OPEN = 30.0               # 夹爪 >30 视为张开（入盒完成判据之一）
@@ -109,6 +114,14 @@ def smooth_move(robot, cur6, tgt6, lo, hi, duration_s=1.5):
         time.sleep(1 / FPS)
 
 
+def safe_return(robot, cur_q6, start_q6, lo, hi):
+    """回起点两段走：先抬升过渡再平移回落，避免关节插值直线扫过桌面碰倒积木。"""
+    lift_q5 = hc.raised_hover_variant(cur_q6[:5], lo, hi, RAISE_M)
+    lift_q6 = np.concatenate([lift_q5, [cur_q6[5]]])
+    smooth_move(robot, cur_q6, lift_q6, lo, hi, duration_s=0.8)
+    smooth_move(robot, lift_q6, start_q6, lo, hi, duration_s=1.2)
+
+
 def detect_block(obs):
     c, n = hc.green_centroid_rgb(obs["front"])
     return c
@@ -130,6 +143,7 @@ def pixel_servo(robot, dataset, hover_proj, lo, hi, events, block_start):
     ARRIVED_OCC_PX = 45.0
     lost = 0
     err_norm = float("nan")
+    z0 = None            # 伺服起点指尖高度（防下探基准）
     hist = []
     for it in range(args.servo_iters):
         if events["exit_early"] or events["stop_recording"]:
@@ -137,6 +151,8 @@ def pixel_servo(robot, dataset, hover_proj, lo, hi, events, block_start):
         t0 = time.perf_counter()
         obs = robot.get_observation()
         q = obs_state6(obs)
+        if z0 is None:
+            z0 = hc.fk_tip(q[:5])[2]
         block = detect_block(obs)
         if block is None:
             pred_err = float(np.linalg.norm(hover_proj(q[:5]) - block_start))
@@ -150,6 +166,11 @@ def pixel_servo(robot, dataset, hover_proj, lo, hi, events, block_start):
             time.sleep(0.1)
             continue
         lost = 0
+        disturb = float(np.linalg.norm(np.array(block) - block_start))
+        if disturb > SERVO_DISTURB_PX:
+            print(f"    [伺服 {it}] ❌ 积木被扰动（位移 {disturb:.0f}px > {SERVO_DISTURB_PX:.0f}）"
+                  f"——夹爪碰到它了，弃集")
+            return None
         err = hover_proj(q[:5]) - np.array(block)
         err_norm = float(np.linalg.norm(err))
         if err_norm <= SERVO_TOL_PX:
@@ -170,6 +191,15 @@ def pixel_servo(robot, dataset, hover_proj, lo, hi, events, block_start):
         dq = np.linalg.solve(J.T @ J + lam * np.eye(5), J.T @ (-err))
         dq = np.clip(dq, -SERVO_MAX_STEP_DEG, SERVO_MAX_STEP_DEG)
         q_cmd = clamp6(np.concatenate([q[:5] + dq, [q[5]]]), lo, hi)
+        # 下探护栏：伺服只做横向修正，单轮下探超 1mm 缩步；累计超 1.5cm = 悬停塌陷，弃集
+        z_cur, z_cmd = hc.fk_tip(q[:5])[2], hc.fk_tip(q_cmd[:5])[2]
+        if z_cur - z_cmd > SERVO_MAX_DROP_M:
+            dq *= SERVO_MAX_DROP_M / (z_cur - z_cmd)
+            q_cmd = clamp6(np.concatenate([q[:5] + dq, [q[5]]]), lo, hi)
+            z_cmd = hc.fk_tip(q_cmd[:5])[2]
+        if z0 - z_cmd > SERVO_DROP_ABORT_M:
+            print(f"    [伺服 {it}] ❌ 指尖累计下探 {(z0 - z_cmd) * 100:.1f}cm——悬停塌陷，弃集")
+            return None
         sent = robot.send_action(as_action(q_cmd))
         record_frame(dataset, obs, np.array(list(sent.values())))
         print(f"    [伺服 {it}] 残差 {err_norm:5.0f}px → 步进 {np.round(dq, 1)}")
@@ -356,13 +386,18 @@ def main():
                 print(f"  积木 ({block[0]:.0f},{block[1]:.0f}) → 预抓取 {np.round(tgt, 1)}")
                 print("  ⚠️ 臂开始运动，手移开！")
                 cur = obs_state6(robot.get_observation())
-                smooth_move_recorded(robot, dataset, cur, tgt, lo, hi)
+                # 防碰倒：先抬升到积木正上方过渡点，再垂直下落至悬停位（不水平横穿积木）
+                lift_q6 = np.concatenate([hc.raised_hover_variant(tgt[:5], lo, hi, RAISE_M),
+                                          [tgt[5]]])
+                print(f"  安全路径: 过渡点 {np.round(lift_q6, 1)}（+{RAISE_M * 100:.0f}cm）→ 垂降悬停")
+                smooth_move_recorded(robot, dataset, cur, lift_q6, lo, hi, duration_s=1.2)
+                smooth_move_recorded(robot, dataset, lift_q6, tgt, lo, hi, duration_s=0.8)
                 q_end = pixel_servo(robot, dataset, hover_proj, lo, hi, events,
                                     np.array(block, float))
                 if q_end is None:
                     print("  ❌ 伺服失败，弃集回起点")
                     dataset.clear_episode_buffer()
-                    smooth_move(robot, obs_state6(robot.get_observation()), start_q6, lo, hi)
+                    safe_return(robot, obs_state6(robot.get_observation()), start_q6, lo, hi)
                     continue
                 print("  ── ACT 接管 ──")
                 policy_phase(robot, dataset, policy_pkg, lo, hi, events)
@@ -371,7 +406,7 @@ def main():
                     print("  ← 作废本集，重录")
                     dataset.clear_episode_buffer()
                     failed += 1
-                    smooth_move(robot, obs_state6(robot.get_observation()), start_q6, lo, hi)
+                    safe_return(robot, obs_state6(robot.get_observation()), start_q6, lo, hi)
                     continue
                 last_obs = robot.get_observation()
                 v = verdict(last_obs)
@@ -380,7 +415,7 @@ def main():
                     print(f"  ❌ 未成功（{v}），弃集不存（v4 只收成功演示）")
                     failed += 1
                     dataset.clear_episode_buffer()
-                    smooth_move(robot, obs_state6(last_obs), start_q6, lo, hi)
+                    safe_return(robot, obs_state6(last_obs), start_q6, lo, hi)
                     continue
                 ep_passed = True
                 try:
@@ -390,7 +425,7 @@ def main():
                     pass
                 results.append((saved, v))
                 print(f"  集完成: {v}（已存 {saved} 条 / 弃 {failed} 条）")
-                smooth_move(robot, obs_state6(last_obs), start_q6, lo, hi)
+                safe_return(robot, obs_state6(last_obs), start_q6, lo, hi)
     except KeyboardInterrupt:
         print("\n⚠️ Ctrl-C：保存在途数据并安全退出")
     finally:

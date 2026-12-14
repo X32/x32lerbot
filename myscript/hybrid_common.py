@@ -98,6 +98,31 @@ def fit_project(P3, px, lam=1e-3):
     F = feats3(P3)
     return np.linalg.solve(F.T @ F + lam * np.eye(F.shape[1]), F.T @ px)
 
+# ═══ 安全轨迹（防碰倒：积木 4cm 立方，任何移动不得水平横穿它）═══
+
+def raised_hover_variant(q5, lo, hi, dz=0.04):
+    """FK 网格搜索：把悬停位抬高 dz 的过渡关节。
+
+    只动 shoulder_lift/elbow_flex（抬升自由度），要求水平漂移 <1.5cm
+    （过渡点必须保持在积木正上方），结果 clamp 在关节限位内。
+    用于"先抬升平移、再垂直下落"的两段式移动。
+    """
+    base = fk_tip(q5)
+    best, best_score = np.asarray(q5, float).copy(), None
+    for d1 in np.arange(-45, 45.1, 3.0):        # shoulder_lift
+        for d2 in np.arange(-25, 25.1, 2.5):    # elbow_flex
+            q = np.asarray(q5, float).copy()
+            q[1] += d1
+            q[2] += d2
+            q = np.clip(q, np.asarray(lo[:5], float), np.asarray(hi[:5], float))
+            p = fk_tip(q)
+            score = (abs(p[2] - base[2] - dz)
+                     + 4.0 * max(float(np.hypot(*(p[:2] - base[:2]))) - 0.015, 0.0)
+                     + 0.02 * (abs(d1) + abs(d2)) / 70.0)  # 轻微偏向小改动
+            if best_score is None or score < best_score:
+                best, best_score = q, score
+    return best
+
 # ═══ 演示数据加载 ═══
 
 def load_v3_states():
